@@ -29,8 +29,11 @@ podman-build:
 	podman build --build-arg CODENAME=${CODENAME} -t ${IMAGE} rootfs
 	podman tag ${IMAGE} ${MUTABLE_IMAGE}
 
-test: podman-build test-style
+test: test-config podman-build test-style
 	./_test/test.sh ${VERSION}
+
+test-config:
+	./_test/haproxy-config-test.sh
 
 test-style:
 	${DEV_ENV_CMD} shellcheck $(SHELL_SCRIPTS)

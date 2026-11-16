@@ -51,7 +51,7 @@ init_default_env() {
     if [[ -z "$DRYCC_VALKEY_PASSWORD" ]]; then
         error "DRYCC_VALKEY_PASSWORD cannot be empty"
     fi
-    mkdir -p /data/{server,sentinel}
+    mkdir -p /data/{server,sentinel,proxy}
     SERVER_PORT=${SERVER_PORT:-6379}
     SENTINEL_PORT=${SENTINEL_PORT:-26379}
     REDISCLI_AUTH="$DRYCC_VALKEY_PASSWORD"

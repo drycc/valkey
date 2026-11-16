@@ -1,157 +1,385 @@
 #!/usr/bin/env bash
 
+set -euo pipefail
+
 VERSION="$1"
+ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
 CONTAINER_PROXY_NAME="valkey-benchmark-proxy"
 CONTAINER_MASTER_NAME="valkey-benchmark-master"
 CONTAINER_SLAVE1_NAME="valkey-benchmark-slave1"
 CONTAINER_SLAVE2_NAME="valkey-benchmark-slave2"
 NETWORK_NAME="valkey-benchmark-net"
-DRYCC_VALKEY_PASSWORD=123456
+DRYCC_VALKEY_PASSWORD="drycc-\$test-123"
+VALKEY_IMAGE="registry.drycc.cc/drycc/valkey:${VERSION}"
+CONTAINER_NAMES=("$CONTAINER_MASTER_NAME" "$CONTAINER_SLAVE1_NAME" "$CONTAINER_SLAVE2_NAME")
+NODE_HOSTS=(drycc-valkey-0.drycc-valkey drycc-valkey-1.drycc-valkey drycc-valkey-2.drycc-valkey)
+NODE_FQDNS=()
+for node_host in "${NODE_HOSTS[@]}"; do
+    NODE_FQDNS+=("${node_host}.testing.svc.cluster.local")
+done
+LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/valkey-haproxy-test.XXXXXX")
+SUBSCRIBE_PID=""
+
+function dump-logs {
+    local logfile
+    for logfile in "${LOG_DIR}"/*.log; do
+        if [[ -f "$logfile" ]]; then
+            echo "----- ${logfile} (last 80 lines) -----"
+            tail -n 80 "$logfile"
+        fi
+    done
+}
 
 function clean_before_exit {
-    # delay before exiting, so stdout/stderr flushes through the logging system
+    if [[ -n "$SUBSCRIBE_PID" ]] && kill -0 "$SUBSCRIBE_PID" >/dev/null 2>&1; then
+        kill "$SUBSCRIBE_PID" >/dev/null 2>&1 || true
+    fi
     clean-valkey
+    rm -rf "$LOG_DIR"
 }
 trap clean_before_exit EXIT
 
-ensure-network() {
-    # Use a dedicated bridge network so each container gets a unique IP and
-    # can reach its neighbours. The default rootless networking (pasta) makes
-    # every container share the host IP, which breaks master/replica/sentinel
-    # discovery because containers cannot connect to each other by that IP.
+function fail {
+    echo "error: $*" >&2
+    dump-logs
+    exit 1
+}
+
+function ensure-network() {
+    # Use a dedicated DNS-enabled bridge network so stable StatefulSet-style
+    # names resolve to changing container IPs, as they do in Kubernetes.
     if ! podman network exists "$NETWORK_NAME" >/dev/null 2>&1; then
-        podman network create "$NETWORK_NAME" >/dev/null
+        podman network create --disable-dns=false "$NETWORK_NAME" >/dev/null
     fi
 }
 
-start-valkey-master() {
+function run-valkey-node() {
+    local index="$1"
+    local name="${CONTAINER_NAMES[$index]}"
     podman run -d \
       --rm \
       --network "$NETWORK_NAME" \
+      --network-alias "${NODE_HOSTS[$index]}" \
+      --network-alias "${NODE_FQDNS[$index]}" \
       --env "REDISCLI_AUTH=$DRYCC_VALKEY_PASSWORD" \
       --env "DRYCC_VALKEY_PASSWORD=$DRYCC_VALKEY_PASSWORD" \
-      --name "$CONTAINER_MASTER_NAME" \
-      "registry.drycc.cc/drycc/valkey:$VERSION" \
-      sleep infinity
+      --env "DRYCC_VALKEY_REPLICAS=3" \
+      --env "POD_NAMESPACE=testing" \
+      --env "DRYCC_VALKEY_CLUSTER_DOMAIN=cluster.local" \
+      --name "$name" \
+      "$VALKEY_IMAGE" \
+      sleep infinity >/dev/null
 
-    master_ip=$(podman exec "$CONTAINER_MASTER_NAME" hostname -i | tr -d '\r\n')
-    podman exec --env "DRYCC_VALKEY_SENTINEL=$master_ip" "$CONTAINER_MASTER_NAME" init-stack valkey-start server "$master_ip"  &
-    podman exec --env "DRYCC_VALKEY_SENTINEL=$master_ip" "$CONTAINER_MASTER_NAME" init-stack valkey-start sentinel "$master_ip" &
+    podman exec --env "DRYCC_VALKEY_SENTINEL=${NODE_HOSTS[0]}" "$name" \
+      init-stack valkey-start server "${NODE_HOSTS[$index]}" >"${LOG_DIR}/${name}-server.log" 2>&1 &
+    podman exec --env "DRYCC_VALKEY_SENTINEL=${NODE_HOSTS[0]}" "$name" \
+      init-stack valkey-start sentinel "${NODE_HOSTS[$index]}" >"${LOG_DIR}/${name}-sentinel.log" 2>&1 &
 }
 
-start-valkey-slave1() {
-    podman run -d \
-      --rm \
-      --network "$NETWORK_NAME" \
-      --env "REDISCLI_AUTH=$DRYCC_VALKEY_PASSWORD" \
-      --env "DRYCC_VALKEY_PASSWORD=$DRYCC_VALKEY_PASSWORD" \
-      --name "$CONTAINER_SLAVE1_NAME" \
-      "registry.drycc.cc/drycc/valkey:$VERSION" \
-      sleep infinity
-
-    slave1_ip=$(podman exec -it "$CONTAINER_SLAVE1_NAME" hostname -i | tr -d '\r\n')
-    podman exec --env "DRYCC_VALKEY_SENTINEL=$master_ip" "$CONTAINER_SLAVE1_NAME" init-stack valkey-start server "$slave1_ip" &
-    podman exec --env "DRYCC_VALKEY_SENTINEL=$master_ip" "$CONTAINER_SLAVE1_NAME" init-stack valkey-start sentinel "$slave1_ip" &
+function start-valkey-master() {
+    run-valkey-node 0
 }
 
-start-valkey-slave2() {
-    podman run -d \
-      --rm \
-      --network "$NETWORK_NAME" \
-      --env "REDISCLI_AUTH=$DRYCC_VALKEY_PASSWORD" \
-      --env "DRYCC_VALKEY_PASSWORD=$DRYCC_VALKEY_PASSWORD" \
-      --name "$CONTAINER_SLAVE2_NAME" \
-      "registry.drycc.cc/drycc/valkey:$VERSION" \
-      sleep infinity
-
-    slave2_ip=$(podman exec -it "$CONTAINER_SLAVE2_NAME" hostname -i | tr -d '\r\n')
-    podman exec --env "DRYCC_VALKEY_SENTINEL=$master_ip" "$CONTAINER_SLAVE2_NAME" init-stack valkey-start server "$slave2_ip" &
-    podman exec --env "DRYCC_VALKEY_SENTINEL=$master_ip" "$CONTAINER_SLAVE2_NAME" init-stack valkey-start sentinel "$slave2_ip" &
+function start-valkey-slave1() {
+    run-valkey-node 1
 }
 
-start-valkey-proxy() {
+function start-valkey-slave2() {
+    run-valkey-node 2
+}
+
+function start-node-by-index() {
+    case "$1" in
+        0) start-valkey-master ;;
+        1) start-valkey-slave1 ;;
+        2) start-valkey-slave2 ;;
+        *) fail "invalid node index $1" ;;
+    esac
+}
+
+function start-valkey-proxy() {
     podman run -d \
       --rm \
       --network "$NETWORK_NAME" \
       --env "REDISCLI_AUTH=$DRYCC_VALKEY_PASSWORD" \
       --env "DRYCC_VALKEY_PASSWORD=$DRYCC_VALKEY_PASSWORD" \
+      --env "DRYCC_VALKEY_REPLICAS=3" \
+      --env "POD_NAMESPACE=testing" \
+      --env "DRYCC_VALKEY_CLUSTER_DOMAIN=cluster.local" \
       --name "$CONTAINER_PROXY_NAME" \
-      "registry.drycc.cc/drycc/valkey:$VERSION" \
-      sleep infinity
+      "$VALKEY_IMAGE" \
+      sleep infinity >/dev/null
 
-    podman exec --env "DRYCC_VALKEY_SENTINEL=$master_ip" "$CONTAINER_PROXY_NAME" init-stack valkey-start proxy &
+    podman exec --env "DRYCC_VALKEY_SENTINEL=${NODE_HOSTS[0]}" "$CONTAINER_PROXY_NAME" \
+      init-stack valkey-start proxy >"${LOG_DIR}/proxy.log" 2>&1 &
 }
 
-clean-valkey() {
+function clean-valkey() {
     {
         podman kill "$CONTAINER_PROXY_NAME"
         podman kill "$CONTAINER_SLAVE1_NAME"
         podman kill "$CONTAINER_SLAVE2_NAME"
         podman kill "$CONTAINER_MASTER_NAME"
         podman network rm -f "$NETWORK_NAME"
-    } >>/dev/null 2>&1
+    } >>/dev/null 2>&1 || true
+}
+
+function normalize-cli-output() {
+    sed '/^[[:space:]]*$/d' | tr -d '\r'
+}
+
+function get-master-info() {
+    local source_container="$1"
+    podman exec "$source_container" init-stack valkey-cli -p 26379 sentinel get-master-addr-by-name drycc |
+      normalize-cli-output
+}
+
+function current-master-host() {
+    get-master-info "$1" | sed -n '1p' | tr -d '\r'
+}
+
+function wait-for-proxy() {
+    for ((i = 1; i <= 60; i += 1)); do
+        if podman exec "$CONTAINER_PROXY_NAME" init-stack valkey-cli -p 16379 ping 2>/dev/null | grep -q PONG; then
+            return 0
+        fi
+        sleep 2s
+    done
+    return 1
+}
+
+function wait-for-proxy-unavailable() {
+    for ((i = 1; i <= 30; i += 1)); do
+        if ! podman exec "$CONTAINER_PROXY_NAME" init-stack valkey-cli -p 16379 ping >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1s
+    done
+    return 1
+}
+
+function wait-for-quorum() {
+    local source_container="$1"
+    for ((i = 1; i <= 60; i += 1)); do
+        if podman exec "$source_container" init-stack valkey-cli -p 26379 sentinel ckquorum drycc 2>/dev/null | grep -q '^OK'; then
+            return 0
+        fi
+        sleep 2s
+    done
+    return 1
+}
+
+function wait-for-replication() {
+    local source_container="$1"
+    local master_info=()
+    for ((i = 1; i <= 60; i += 1)); do
+        mapfile -t master_info < <(get-master-info "$source_container")
+        if [[ "${#master_info[@]}" -eq 2 ]]; then
+            replica_count=$(podman exec "$source_container" init-stack valkey-cli \
+              -h "${master_info[0]}" -p "${master_info[1]}" info replication 2>/dev/null | grep -c 'state=online' || true)
+            if [[ "$replica_count" -eq 2 ]]; then
+                return 0
+            fi
+        fi
+        sleep 2s
+    done
+    return 1
+}
+
+function assert-proxy-read-write() {
+    local value="$1"
+    local response
+    response=$(podman exec "$CONTAINER_PROXY_NAME" init-stack valkey-cli -p 16379 set haproxy-integration-key "$value" |
+      normalize-cli-output)
+    [[ "$response" == 'OK' ]] || fail "proxy SET returned '${response}'"
+    response=$(podman exec "$CONTAINER_PROXY_NAME" init-stack valkey-cli -p 16379 get haproxy-integration-key |
+      normalize-cli-output)
+    [[ "$response" == "$value" ]] || fail "proxy GET returned '${response}', expected '${value}'"
+}
+
+function proxy-run-id() {
+    podman exec "$CONTAINER_PROXY_NAME" init-stack valkey-cli -p 16379 info server |
+      sed -n 's/^run_id:\([0-9a-f]*\).*/\1/p' | tr -d '\r'
+}
+
+function current-master-run-id() {
+    local source_container="$1"
+    local master_info=()
+    mapfile -t master_info < <(get-master-info "$source_container")
+    [[ "${#master_info[@]}" -eq 2 ]] || return 1
+    podman exec "$source_container" init-stack valkey-cli \
+      -h "${master_info[0]}" -p "${master_info[1]}" info server |
+      sed -n 's/^run_id:\([0-9a-f]*\).*/\1/p' | tr -d '\r'
+}
+
+function assert-proxy-routes-current-master() {
+    local proxy_id
+    local master_id
+    proxy_id=$(proxy-run-id)
+    master_id=$(current-master-run-id "$CONTAINER_MASTER_NAME")
+    [[ -n "$proxy_id" && -n "$master_id" && "$proxy_id" == "$master_id" ]] ||
+      fail "proxy run_id '${proxy_id}' does not match Sentinel master run_id '${master_id}'"
+}
+
+function trigger-sentinel-failover() {
+    local response
+    for ((i = 1; i <= 60; i += 1)); do
+        response=$(podman exec "$CONTAINER_MASTER_NAME" init-stack valkey-cli -p 26379 \
+          SENTINEL FAILOVER drycc 2>&1 | normalize-cli-output)
+        if [[ "$response" == 'OK' ]]; then
+            printf '%s\n' "$response"
+            return 0
+        fi
+        if [[ "$response" != *NOGOODSLAVE* ]]; then
+            printf '%s\n' "$response"
+            return 1
+        fi
+        sleep 2s
+    done
+    printf '%s\n' "$response"
+    return 1
+}
+
+function wait-for-master-change() {
+    local old_master="$1"
+    local new_master=""
+    for ((i = 1; i <= 60; i += 1)); do
+        new_master=$(current-master-host "$CONTAINER_MASTER_NAME")
+        if [[ -n "$new_master" && "$new_master" != "$old_master" ]]; then
+            return 0
+        fi
+        sleep 2s
+    done
+    return 1
+}
+
+function wait-for-subscriber() {
+    local subscribers
+    for ((i = 1; i <= 30; i += 1)); do
+        if ! kill -0 "$SUBSCRIBE_PID" >/dev/null 2>&1; then
+            return 1
+        fi
+        subscribers=$(podman exec "$CONTAINER_PROXY_NAME" init-stack valkey-cli -p 16379 \
+          PUBLISH haproxy-failover-test before-failover 2>/dev/null | normalize-cli-output || true)
+        if [[ "$subscribers" == '1' ]]; then
+            return 0
+        fi
+        sleep 1s
+    done
+    return 1
+}
+
+function wait-for-subscriber-exit() {
+    for ((i = 1; i <= 30; i += 1)); do
+        if ! kill -0 "$SUBSCRIBE_PID" >/dev/null 2>&1; then
+            wait "$SUBSCRIBE_PID" || true
+            SUBSCRIBE_PID=""
+            return 0
+        fi
+        sleep 1s
+    done
+    return 1
 }
 
 clean-valkey
 ensure-network
 start-valkey-master
+
+# Start the proxy before both replicas. It must remain alive with no initial
+# majority and recover through health checks without a restart.
+start-valkey-proxy
+if ! haproxy_version=$(podman exec "$CONTAINER_PROXY_NAME" init-stack haproxy -vv 2>/dev/null); then
+    fail "HAProxy is not installed in the image"
+fi
+grep -q 'HAProxy version 3.4.0' <<<"$haproxy_version" || fail "unexpected HAProxy version: ${haproxy_version}"
+if podman exec "$CONTAINER_PROXY_NAME" init-stack bash -c 'command -v valkey-sentinel-proxy' >/dev/null 2>&1; then
+    fail "valkey-sentinel-proxy is still installed"
+fi
+"${ROOT_DIR}/_test/proxy-start-test.sh" "$CONTAINER_PROXY_NAME" || fail "proxy startup error propagation checks failed"
+
 start-valkey-slave1
 start-valkey-slave2
-start-valkey-proxy
+wait-for-proxy || fail "HAProxy did not become ready after the Sentinels started"
+wait-for-quorum "$CONTAINER_MASTER_NAME" || fail "Sentinel quorum did not become ready"
+wait-for-replication "$CONTAINER_MASTER_NAME" || fail "initial replication did not become ready"
+assert-proxy-read-write before-majority-loss
+assert-proxy-routes-current-master
+echo "HAProxy normal routing and authentication checks passed..."
+
 echo "run valkey proxy benchmark..."
-podman exec "$CONTAINER_PROXY_NAME" init-stack valkey-benchmark -p 16379 -a $DRYCC_VALKEY_PASSWORD
+podman exec "$CONTAINER_PROXY_NAME" init-stack valkey-benchmark -p 16379 -a "$DRYCC_VALKEY_PASSWORD"
 
 echo "run valkey master benchmark..."
-podman exec "$CONTAINER_MASTER_NAME" init-stack valkey-benchmark -a $DRYCC_VALKEY_PASSWORD
+podman exec "$CONTAINER_MASTER_NAME" init-stack valkey-benchmark -a "$DRYCC_VALKEY_PASSWORD"
 
 echo "check slave all keys..."
 KEYS=$(podman exec "$CONTAINER_MASTER_NAME" bash -c 'init-stack valkey-cli KEYS "*"')
 if [[ "${KEYS}" == "" ]]; then
-    echo "error: there is no data from the database"
-    exit 1
+    fail "there is no data from the database"
 fi
 
-echo "check sentinel $CONTAINER_MASTER_NAME get master..."
-MASTER=$(podman exec "$CONTAINER_MASTER_NAME" init-stack valkey-cli -p 26379 sentinel get-master-addr-by-name drycc)
-if [[ "${MASTER}" == "" ]]; then
-    echo "error: unable to obtain master information"
-    exit 1
-fi
+# Stop only the non-master nodes. The Valkey master remains healthy, but two
+# Sentinels are gone, so the mixed check must reject new proxy connections.
+old_master=$(current-master-host "$CONTAINER_MASTER_NAME")
+master_index=""
+for i in 0 1 2; do
+    if [[ "${NODE_HOSTS[$i]}" == "$old_master" ]]; then
+        master_index="$i"
+    fi
+done
+[[ -n "$master_index" ]] || fail "cannot locate master ${old_master}"
+stopped_indices=()
+for i in 0 1 2; do
+    if [[ "$i" -ne "$master_index" ]]; then
+        stopped_indices+=("$i")
+        podman kill "${CONTAINER_NAMES[$i]}" >/dev/null
+    fi
+done
+podman exec "${CONTAINER_NAMES[$master_index]}" init-stack valkey-cli \
+  -h "${NODE_HOSTS[$master_index]}" -p 6379 ping | grep -q PONG ||
+  fail "master unexpectedly became unavailable during the majority test"
+wait-for-proxy-unavailable || fail "proxy still accepts new connections without a Sentinel majority"
+echo "HAProxy rejects new connections without a Sentinel majority..."
 
-echo "check sentinel $CONTAINER_SLAVE1_NAME get master..."
-MASTER=$(podman exec "$CONTAINER_SLAVE1_NAME" init-stack valkey-cli -p 26379 sentinel get-master-addr-by-name drycc)
-if [[ "${MASTER}" == "" ]]; then
-    echo "error: unable to obtain master information"
-    exit 1
-fi
+for i in "${stopped_indices[@]}"; do
+    start-node-by-index "$i"
+done
+wait-for-proxy || fail "HAProxy did not recover after the Sentinel majority returned"
+wait-for-quorum "$CONTAINER_MASTER_NAME" || fail "Sentinel quorum did not recover"
+wait-for-replication "$CONTAINER_MASTER_NAME" || fail "replication did not recover"
+assert-proxy-read-write after-majority-recovery
+assert-proxy-routes-current-master
+echo "HAProxy recovered automatically after the Sentinel majority returned..."
 
-echo "check sentinel $CONTAINER_SLAVE2_NAME get master..."
-MASTER=$(podman exec "$CONTAINER_SLAVE2_NAME" init-stack valkey-cli -p 26379 sentinel get-master-addr-by-name drycc)
-if [[ "${MASTER}" == "" ]]; then
-    echo "error: unable to obtain master information"
-    exit 1
-fi
+# Keep a real long-lived connection through the proxy. Demoting its backend
+# must close it; a fresh client must then reach the new master.
+podman exec "$CONTAINER_PROXY_NAME" init-stack valkey-cli -p 16379 \
+  SUBSCRIBE haproxy-failover-test >"${LOG_DIR}/subscriber.log" 2>&1 &
+SUBSCRIBE_PID=$!
+wait-for-subscriber || fail "SUBSCRIBE connection did not become ready"
 
-echo "check sentinel $CONTAINER_MASTER_NAME get slaves..."
-SLAVES=$(podman exec "$CONTAINER_MASTER_NAME" init-stack valkey-cli -p 26379 sentinel replicas drycc)
-if [[ "${SLAVES}" == "" ]]; then
-    echo "error: unable to obtain slaves information"
-    exit 1
-fi
+old_master=$(current-master-host "$CONTAINER_MASTER_NAME")
+failover_response=$(trigger-sentinel-failover || true)
+[[ "$failover_response" == 'OK' ]] || fail "unable to trigger controlled Sentinel failover: ${failover_response}"
+wait-for-master-change "$old_master" || fail "Sentinel master did not change"
+wait-for-subscriber-exit || fail "existing proxy connection remained open after its master was demoted"
+wait-for-proxy || fail "HAProxy did not recover after Sentinel failover"
+assert-proxy-read-write after-failover
+assert-proxy-routes-current-master
+echo "HAProxy closed stale sessions and routed new clients to the new master..."
 
-echo "check sentinel $CONTAINER_SLAVE1_NAME get slaves..."
-SLAVES=$(podman exec "$CONTAINER_SLAVE1_NAME" init-stack valkey-cli -p 26379 sentinel replicas drycc)
-if [[ "${SLAVES}" == "" ]]; then
-    echo "error: unable to obtain slaves information"
-    exit 1
-fi
-
-echo "check sentinel $CONTAINER_SLAVE2_NAME get slaves..."
-SLAVES=$(podman exec "$CONTAINER_SLAVE2_NAME" init-stack valkey-cli -p 26379 sentinel replicas drycc)
-if [[ "${SLAVES}" == "" ]]; then
-    echo "error: unable to obtain slaves information"
-    exit 1
-fi
+for container in "$CONTAINER_MASTER_NAME" "$CONTAINER_SLAVE1_NAME" "$CONTAINER_SLAVE2_NAME"; do
+    echo "check sentinel $container get master..."
+    MASTER=$(get-master-info "$container")
+    if [[ "${MASTER}" == "" ]]; then
+        fail "unable to obtain master information from ${container}"
+    fi
+    echo "check sentinel $container get slaves..."
+    SLAVES=$(podman exec "$container" init-stack valkey-cli -p 26379 sentinel replicas drycc)
+    if [[ "${SLAVES}" == "" ]]; then
+        fail "unable to obtain slaves information from ${container}"
+    fi
+done
 
 echo "all test ok..."

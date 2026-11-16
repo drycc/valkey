@@ -2,6 +2,7 @@ imageOrg: "drycc"
 imagePullPolicy: "Always"
 imageTag: "canary"
 imageRegistry: "registry.drycc.cc"
+clusterDomain: "cluster.local"
 
 ## Enable diagnostic mode
 ##

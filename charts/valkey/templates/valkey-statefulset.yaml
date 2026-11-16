@@ -41,8 +41,17 @@ spec:
               key: password
         - name: DRYCC_VALKEY_SENTINEL
           value: drycc-valkey
+        - name: DRYCC_VALKEY_REPLICAS
+          value: {{ .Values.replicas | quote }}
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: DRYCC_VALKEY_CLUSTER_DOMAIN
+          value: {{ .Values.clusterDomain | quote }}
         ports:
         - containerPort: 16379
+        - containerPort: 8404
         {{- with index .Values "proxy" "resources" }}
         resources:
           {{- toYaml . | nindent 10 }}
@@ -53,24 +62,27 @@ spec:
           timeoutSeconds: 5
           successThreshold: 1
           failureThreshold: 22
-          tcpSocket:
-            port: 16379
+          httpGet:
+            path: /healthz
+            port: 8404
         livenessProbe:
           initialDelaySeconds: 20
           periodSeconds: 5
           timeoutSeconds: 5
           successThreshold: 1
           failureThreshold: 5
-          tcpSocket:
-            port: 16379
+          httpGet:
+            path: /healthz
+            port: 8404
         readinessProbe:
           initialDelaySeconds: 20
           periodSeconds: 5
           timeoutSeconds: 1
           successThreshold: 1
           failureThreshold: 5
-          tcpSocket:
-            port: 16379
+          httpGet:
+            path: /healthz
+            port: 8404
       - name: drycc-valkey-server
         image: {{.Values.imageRegistry}}/{{.Values.imageOrg}}/valkey:{{ .Values.imageTag }}
         imagePullPolicy: {{ .Values.imagePullPolicy }}

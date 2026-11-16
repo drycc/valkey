@@ -5,7 +5,7 @@ ARG DRYCC_UID=1001 \
   DRYCC_GID=1001 \
   DRYCC_HOME_DIR=/data \
   VALKEY_VERSION="9.1.3" \
-  VALKEY_SENTINEL_PROXY_VERSION="2.1.0" \
+  HAPROXY_VERSION="3.4.0" \
   REDIS_EXPORTER_VERSION="1.97.0"
 
 RUN groupadd drycc --gid ${DRYCC_GID} \
@@ -16,7 +16,7 @@ COPY etc/valkey /etc/valkey
 COPY bin/valkey-start /bin/valkey-start
 
 RUN install-stack valkey ${VALKEY_VERSION} \
-  && install-stack valkey-sentinel-proxy ${VALKEY_SENTINEL_PROXY_VERSION} \
+  && install-stack haproxy ${HAPROXY_VERSION} \
   && install-stack redis_exporter $REDIS_EXPORTER_VERSION \
   && rm -rf \
       /usr/share/doc \
