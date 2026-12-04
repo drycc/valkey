@@ -8,6 +8,7 @@ response=$(
     valkey-cli \
     -h localhost \
     -p "${SERVER_PORT}" \
+    --user "${DRYCC_VALKEY_USERNAME}" \
     ping
 )
 if [ "$?" -eq "124" ]; then

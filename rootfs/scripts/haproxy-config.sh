@@ -129,7 +129,7 @@ done
 cat >>"$output_file" <<'EOF'
   option tcp-check
   tcp-check connect
-  tcp-check send AUTH\ "${DRYCC_VALKEY_PASSWORD}"\r\n
+  tcp-check send AUTH\ "${DRYCC_VALKEY_USERNAME}"\ "${DRYCC_VALKEY_PASSWORD}"\r\n
   tcp-check expect string +OK
   tcp-check send info\ replication\r\n
   tcp-check send QUIT\r\n
@@ -153,7 +153,7 @@ for ((i = 0; i < replicas; i += 1)); do
 backend sentinel_master_${i}
   option tcp-check
   tcp-check connect
-  tcp-check send AUTH\\ "\${DRYCC_VALKEY_PASSWORD}"\\r\\n
+  tcp-check send AUTH\\ "\${DRYCC_VALKEY_USERNAME}"\\ "\${DRYCC_VALKEY_PASSWORD}"\\r\\n
   tcp-check expect string +OK
   tcp-check send SENTINEL\\ get-master-addr-by-name\\ drycc\\r\\n
   tcp-check expect rstring (\\r\\n[0-9]+\\r\\n|[*]-1\\r\\n|\\r\\n-)

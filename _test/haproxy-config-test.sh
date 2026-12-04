@@ -46,6 +46,7 @@ generate_config_with_overrides() {
     env \
         DRYCC_VALKEY_REPLICAS="$replicas" \
         DRYCC_VALKEY_PASSWORD="$TEST_PASSWORD" \
+        DRYCC_VALKEY_USERNAME=default \
         POD_NAMESPACE="$namespace" \
         DRYCC_VALKEY_CLUSTER_DOMAIN="$cluster_domain" \
         SERVER_PORT="$server_port" \
@@ -77,6 +78,8 @@ assert_contains "$config_three" 'init-state down'
 assert_contains "$config_three" 'on-marked-down shutdown-sessions'
 assert_contains "$config_three" 'timeout tunnel 24d'
 assert_contains "$config_three" "\${DRYCC_VALKEY_PASSWORD}"
+assert_contains "$config_three" "tcp-check send AUTH\\ \"\${DRYCC_VALKEY_USERNAME}\"\\ \"\${DRYCC_VALKEY_PASSWORD}\"\\r\\n"
+assert_count "$config_three" "\${DRYCC_VALKEY_USERNAME}" 4
 assert_not_contains "$config_three" "$TEST_PASSWORD"
 [[ "$(stat -c '%a' "$config_three")" == '600' ]] || fail "configuration mode is not 0600"
 printf 'PASS: three replicas generate unique-majority routing without plaintext credentials\n'
@@ -87,6 +90,7 @@ assert_count "$config_four" 'use-server drycc-valkey-' 4
 assert_count "$config_four" 'backend sentinel_master_' 4
 assert_count "$config_four" '  server drycc-valkey-' 20
 assert_contains "$config_four" 'nbsrv(sentinel_master_0) ge 3'
+assert_count "$config_four" "\${DRYCC_VALKEY_USERNAME}" 5
 assert_not_contains "$config_four" 'drycc-valkey-4'
 printf 'PASS: four replicas require three Sentinel votes\n'
 

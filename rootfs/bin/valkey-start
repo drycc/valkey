@@ -19,10 +19,48 @@ remove_in_file() {
     sed -i "/$match_regex/d" "$filename"
 }
 
+########################
+# Reads the current master from Sentinel
+# Returns:
+#   "<host> <port>" on stdout, or non-zero when the answer is unavailable or invalid
+#########################
 get_master_info() {
-    export REDISCLI_AUTH=${DRYCC_VALKEY_PASSWORD}
-    command="valkey-cli -h ${DRYCC_VALKEY_SENTINEL} -p ${SENTINEL_PORT} sentinel get-master-addr-by-name drycc 2>>/dev/null"
-    eval "$command"
+    local output
+    local -a info=()
+    output=$(
+        timeout -s 3 5 \
+        valkey-cli \
+        -h "${DRYCC_VALKEY_SENTINEL}" \
+        -p "${SENTINEL_PORT}" \
+        --user "${DRYCC_VALKEY_USERNAME}" \
+        sentinel get-master-addr-by-name drycc 2>/dev/null
+    ) || return 1
+    mapfile -t info <<<"${output}"
+    if [[ ${#info[@]} -ne 2 || -z ${info[0]} || ! ${info[1]} =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
+    printf '%s %s\n' "${info[0]}" "${info[1]}"
+}
+
+########################
+# Retries reading the current master while DNS or Sentinel is still starting
+# Arguments:
+#   $1 - max attempts. Default: 30
+#   $2 - sleep between attempts in seconds. Default: 2
+# Returns:
+#   "<host> <port>" on stdout, or non-zero after the retry budget is exhausted
+#########################
+query_master_info() {
+    local retries="${1:-${DRYCC_VALKEY_MASTER_QUERY_RETRIES:-30}}"
+    local interval="${2:-${DRYCC_VALKEY_MASTER_QUERY_INTERVAL:-2}}"
+    local attempt
+    for ((attempt = 1; attempt <= retries; attempt += 1)); do
+        if get_master_info; then
+            return 0
+        fi
+        sleep "${interval}"
+    done
+    return 1
 }
 
 start_valkey_proxy() {
@@ -35,29 +73,54 @@ start_valkey_proxy() {
 start_valkey_server() {
     announce_ip="$1"
     VALKEY_CONFIG_FILE=/data/server/valkey.conf
-    if [ ! -f ${VALKEY_CONFIG_FILE} ]; then
-        cp -rf /etc/valkey/valkey-default.conf ${VALKEY_CONFIG_FILE}
+    if [ ! -f "${VALKEY_CONFIG_FILE}" ]; then
+        cp -rf /etc/valkey/valkey-default.conf "${VALKEY_CONFIG_FILE}"
+    fi
+
+    local old_replicaof=""
+    old_replicaof=$(grep -E '^[[:space:]]*replicaof[[:space:]]+\S+' "${VALKEY_CONFIG_FILE}" | tail -n 1 || true)
+    local master_info=""
+    if [[ -n "${old_replicaof}" ]]; then
+        # A restart already has a topology to fall back to; only wait briefly for a fresh answer.
+        master_info=$(query_master_info 5 2) || true
+    else
+        # First boot or a former master: wait for Sentinel, but never guess a topology.
+        master_info=$(query_master_info 30 2) || true
     fi
 
     # Clean old
-    remove_in_file ${VALKEY_CONFIG_FILE} masterauth
-    remove_in_file ${VALKEY_CONFIG_FILE} requirepass
-    remove_in_file ${VALKEY_CONFIG_FILE} replicaof
-    remove_in_file ${VALKEY_CONFIG_FILE} replica-announce-ip
-    remove_in_file ${VALKEY_CONFIG_FILE} replica-announce-port
+    remove_in_file "${VALKEY_CONFIG_FILE}" masterauth
+    remove_in_file "${VALKEY_CONFIG_FILE}" masteruser
+    remove_in_file "${VALKEY_CONFIG_FILE}" requirepass
+    remove_in_file "${VALKEY_CONFIG_FILE}" replicaof
+    remove_in_file "${VALKEY_CONFIG_FILE}" replica-announce-ip
+    remove_in_file "${VALKEY_CONFIG_FILE}" replica-announce-port
+    remove_in_file "${VALKEY_CONFIG_FILE}" user
     {
         printf "\nmasterauth %s" "${DRYCC_VALKEY_PASSWORD}"
         printf "\nrequirepass %s" "${DRYCC_VALKEY_PASSWORD}"
         printf "\nreplica-announce-ip %s" "${announce_ip}"
         printf "\nreplica-announce-port %s" "${SERVER_PORT}"
-    } >> ${VALKEY_CONFIG_FILE}
-    # Set server slaveof
-    if get_master_info; then
-        # shellcheck disable=SC2207
-        master_info=($(get_master_info))
-        if [ "${master_info[0]}" != "${announce_ip}" ]; then
-            printf "\nreplicaof %s %s" "${master_info[0]}" "${master_info[1]}" >> "${VALKEY_CONFIG_FILE}"
+        if [[ "${DRYCC_VALKEY_USERNAME}" != "default" ]]; then
+            printf "\nmasteruser %s" "${DRYCC_VALKEY_USERNAME}"
+            printf "\nuser %s on >%s ~* &* +@all" "${DRYCC_VALKEY_USERNAME}" "${DRYCC_VALKEY_PASSWORD}"
         fi
+    } >>"${VALKEY_CONFIG_FILE}"
+
+    # Set server slaveof
+    if [[ -n "${master_info}" ]]; then
+        local master_host master_port
+        read -r master_host master_port <<<"${master_info}"
+        if [[ "${master_host}" != "${announce_ip}" ]]; then
+            printf "\nreplicaof %s %s" "${master_host}" "${master_port}" >>"${VALKEY_CONFIG_FILE}"
+        fi
+    elif [[ -n "${old_replicaof}" ]]; then
+        # A restart must not turn a replica into an unconfirmed master. Sentinel
+        # reconfigures the replication target at runtime once it is reachable again.
+        log "WARNING: cannot confirm the current master through Sentinel; keeping the previous replication topology"
+        printf "\n%s" "${old_replicaof}" >>"${VALKEY_CONFIG_FILE}"
+    else
+        error "Cannot confirm the master through Sentinel and no previous replication topology exists; refusing to start as an unconfirmed master"
     fi
     exec valkey-server "${VALKEY_CONFIG_FILE}"
 }
@@ -65,18 +128,32 @@ start_valkey_server() {
 start_valkey_sentinel() {
     announce_ip="$1"
     VALKEY_SENTINEL_CONFIG_FILE=/data/sentinel/valkey-sentinel.conf
-    if [ ! -f ${VALKEY_SENTINEL_CONFIG_FILE} ]; then
-        cp -rf /etc/valkey/valkey-sentinel-default.conf ${VALKEY_SENTINEL_CONFIG_FILE}
+    if [ ! -f "${VALKEY_SENTINEL_CONFIG_FILE}" ]; then
+        cp -rf /etc/valkey/valkey-sentinel-default.conf "${VALKEY_SENTINEL_CONFIG_FILE}"
+    fi
+
+    local old_monitor=""
+    old_monitor=$(grep -E '^[[:space:]]*sentinel[[:space:]]+monitor[[:space:]]+\S+' "${VALKEY_SENTINEL_CONFIG_FILE}" | tail -n 1 || true)
+    local master_info=""
+    if [[ -n "${old_monitor}" ]]; then
+        # A restart already has a topology to fall back to; only wait briefly for a fresh answer.
+        master_info=$(query_master_info 5 2) || true
+    else
+        # During the first bootstrap the local Sentinel is not running yet, so a long
+        # retry loop cannot succeed and would only delay the cluster from forming.
+        master_info=$(query_master_info 3 2) || true
     fi
 
     # Clean old
-    remove_in_file ${VALKEY_SENTINEL_CONFIG_FILE} masterauth
-    remove_in_file ${VALKEY_SENTINEL_CONFIG_FILE} requirepass
-    remove_in_file ${VALKEY_SENTINEL_CONFIG_FILE} primaryauth
-    remove_in_file ${VALKEY_SENTINEL_CONFIG_FILE} "sentinel auth-pass"
-    remove_in_file ${VALKEY_SENTINEL_CONFIG_FILE} "sentinel announce-ip"
-    remove_in_file ${VALKEY_SENTINEL_CONFIG_FILE} "sentinel announce-port"
-    remove_in_file ${VALKEY_SENTINEL_CONFIG_FILE} "sentinel monitor"
+    remove_in_file "${VALKEY_SENTINEL_CONFIG_FILE}" masterauth
+    remove_in_file "${VALKEY_SENTINEL_CONFIG_FILE}" requirepass
+    remove_in_file "${VALKEY_SENTINEL_CONFIG_FILE}" primaryauth
+    remove_in_file "${VALKEY_SENTINEL_CONFIG_FILE}" "sentinel auth-pass"
+    remove_in_file "${VALKEY_SENTINEL_CONFIG_FILE}" "sentinel auth-user"
+    remove_in_file "${VALKEY_SENTINEL_CONFIG_FILE}" "sentinel announce-ip"
+    remove_in_file "${VALKEY_SENTINEL_CONFIG_FILE}" "sentinel announce-port"
+    remove_in_file "${VALKEY_SENTINEL_CONFIG_FILE}" "sentinel monitor"
+    remove_in_file "${VALKEY_SENTINEL_CONFIG_FILE}" user
 
     # Set sentinel config
     {
@@ -84,19 +161,29 @@ start_valkey_sentinel() {
         printf "\nrequirepass %s" "${DRYCC_VALKEY_PASSWORD}"
         printf "\nprimaryauth %s" "${DRYCC_VALKEY_PASSWORD}"
         printf "\nsentinel auth-pass drycc %s" "${DRYCC_VALKEY_PASSWORD}"
+        if [[ "${DRYCC_VALKEY_USERNAME}" != "default" ]]; then
+            printf "\nsentinel auth-user drycc %s" "${DRYCC_VALKEY_USERNAME}"
+            # Sentinel clients (HAProxy checks, valkey-cli) authenticate with the same ACL user.
+            printf "\nuser %s on >%s ~* &* +@all" "${DRYCC_VALKEY_USERNAME}" "${DRYCC_VALKEY_PASSWORD}"
+        fi
         printf "\nsentinel announce-ip %s" "${announce_ip}"
         printf "\nsentinel announce-port %s" "${SENTINEL_PORT}"
-    } >> ${VALKEY_SENTINEL_CONFIG_FILE}
+    } >>"${VALKEY_SENTINEL_CONFIG_FILE}"
 
     # Set monitor
-    if get_master_info; then
-        # shellcheck disable=SC2207
-        master_info=($(get_master_info))
-        printf "\nsentinel monitor drycc %s %s 2" "${master_info[0]}" "${master_info[1]}" >> ${VALKEY_SENTINEL_CONFIG_FILE}
+    if [[ -n "${master_info}" ]]; then
+        local master_host master_port
+        read -r master_host master_port <<<"${master_info}"
+        printf "\nsentinel monitor drycc %s %s 2" "${master_host}" "${master_port}" >>"${VALKEY_SENTINEL_CONFIG_FILE}"
+    elif [[ -n "${old_monitor}" ]]; then
+        # Keep the last known topology on restart instead of monitoring ourselves.
+        log "WARNING: cannot confirm the current master through Sentinel; keeping the previous monitor configuration"
+        printf "\n%s" "${old_monitor}" >>"${VALKEY_SENTINEL_CONFIG_FILE}"
     else
-        printf "\nsentinel monitor drycc %s %s 2" "${announce_ip}" "${SERVER_PORT}" >> ${VALKEY_SENTINEL_CONFIG_FILE}
+        # Initial bootstrap: the first pod monitors its own Valkey server.
+        printf "\nsentinel monitor drycc %s %s 2" "${announce_ip}" "${SERVER_PORT}" >>"${VALKEY_SENTINEL_CONFIG_FILE}"
     fi
-    exec valkey-server $VALKEY_SENTINEL_CONFIG_FILE --sentinel
+    exec valkey-server "${VALKEY_SENTINEL_CONFIG_FILE}" --sentinel
 }
 
 command="$1"

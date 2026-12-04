@@ -75,3 +75,18 @@ persistence:
   enabled: false # Set to true to enable persistence
   size: 5Gi
   storageClass: ""
+
+# The username and password to be used by the on-cluster valkey.
+# The username is a Valkey ACL user used by clients, replication, Sentinel,
+# HAProxy health checks and metrics. If the password is left empty it is generated.
+# Set both explicitly when rendering offline (for example GitOps), so repeated
+# renders produce the same credentials instead of a new random password.
+# Choose the username at installation time: changing it on an existing release
+# is not supported. See README.md for the password rotation procedure and the
+# allowed credential characters.
+username: "default"
+password: ""
+
+# Pod termination grace period. It must leave enough room for the preStop hooks
+# to request a controlled Sentinel failover and observe the old master demotion.
+terminationGracePeriodSeconds: 60

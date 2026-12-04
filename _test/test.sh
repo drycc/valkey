@@ -297,6 +297,8 @@ if podman exec "$CONTAINER_PROXY_NAME" init-stack bash -c 'command -v valkey-sen
     fail "valkey-sentinel-proxy is still installed"
 fi
 "${ROOT_DIR}/_test/proxy-start-test.sh" "$CONTAINER_PROXY_NAME" || fail "proxy startup error propagation checks failed"
+"${ROOT_DIR}/_test/valkey-start-test.sh" "$CONTAINER_PROXY_NAME" || fail "valkey-start behavior checks failed"
+"${ROOT_DIR}/_test/prestop-test.sh" "$CONTAINER_PROXY_NAME" || fail "preStop behavior checks failed"
 
 start-valkey-slave1
 start-valkey-slave2
@@ -381,5 +383,7 @@ for container in "$CONTAINER_MASTER_NAME" "$CONTAINER_SLAVE1_NAME" "$CONTAINER_S
         fail "unable to obtain slaves information from ${container}"
     fi
 done
+
+"${ROOT_DIR}/_test/custom-auth-test.sh" "$VALKEY_IMAGE" || fail "custom username authentication checks failed"
 
 echo "all test ok..."
