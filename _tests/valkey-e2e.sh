@@ -76,6 +76,75 @@ scenario_install() {
     || fail "redis_exporter /metrics did not report redis_up 1"
 }
 
+scenario_auth() {
+  require_base_install
+  ensure_client_pod "$VALKEY_NAMESPACE"
+  valkey_credentials "$VALKEY_NAMESPACE"
+  wait_for 120 assert_proxy_ping "$VALKEY_NAMESPACE" \
+    || fail "proxy PING did not become ready for the auth checks"
+
+  log "assert the chart ACL user can PING through the proxy"
+  local out
+  out=$(client_valkey_cli "$VALKEY_NAMESPACE" -h drycc-valkey -p 16379 ping \
+    2> /dev/null | tr -d '\r\n') || fail "ACL user PING request failed"
+  [ "$out" = "PONG" ] \
+    || fail "ACL user $VALKEY_USERNAME could not PING through the proxy"
+
+  log "assert the default user keeps the same password"
+  out=$(client_valkey_cli_raw "$VALKEY_NAMESPACE" -h drycc-valkey -p 16379 \
+    --user default -a "$VALKEY_PASSWORD" --no-auth-warning ping 2> /dev/null \
+    | tr -d '\r\n') || fail "default user PING request failed"
+  [ "$out" = "PONG" ] || fail "default user could not PING through the proxy"
+
+  log "assert a wrong password is rejected"
+  assert_auth_rejected "$VALKEY_NAMESPACE" "$VALKEY_USERNAME" \
+    "wrong-password-e2e" || fail "a wrong password was not rejected"
+
+  log "assert an unknown user is rejected"
+  assert_auth_rejected "$VALKEY_NAMESPACE" "e2e-missing-user" \
+    "$VALKEY_PASSWORD" || fail "an unknown user was not rejected"
+}
+
+scenario_failover() {
+  require_base_install
+  ensure_client_pod "$VALKEY_NAMESPACE"
+  valkey_credentials "$VALKEY_NAMESPACE"
+  wait_for 120 assert_proxy_ping "$VALKEY_NAMESPACE" \
+    || fail "proxy PING did not become ready for the failover check"
+
+  local old_master new_master key value
+  old_master=$(master_pod "$VALKEY_NAMESPACE") \
+    || fail "could not identify the current master"
+  key="failover:$(date +%s)"
+  value="before-failover"
+  log "write $key through the proxy before deleting master $old_master"
+  assert_proxy_set_get "$VALKEY_NAMESPACE" "$key" "$value" \
+    || fail "could not write before failover"
+
+  log "delete master pod $old_master (graceful preStop failover)"
+  kubectl -n "$VALKEY_NAMESPACE" delete pod "$old_master" --timeout=120s \
+    || fail "could not delete master pod $old_master"
+  new_master=$(wait_master_change "$VALKEY_NAMESPACE" "$old_master" 240) \
+    || fail "Sentinel did not promote a new master"
+  log "Sentinel promoted $new_master"
+
+  wait_statefulset_ready "$VALKEY_NAMESPACE" 3
+  wait_quorum "$VALKEY_NAMESPACE" 3 \
+    || fail "Sentinel quorum did not recover after failover"
+  wait_replication "$VALKEY_NAMESPACE" 3 \
+    || fail "replication did not recover after failover"
+  [ "$(sentinel_master "$VALKEY_NAMESPACE" "$new_master")" = "$new_master.drycc-valkey" ] \
+    || fail "Sentinel does not report $new_master as master"
+  assert_proxy_routes_master "$VALKEY_NAMESPACE" \
+    || fail "proxy does not route to the promoted master"
+  assert_key_value "$VALKEY_NAMESPACE" "$key" "$value" \
+    || fail "key written before failover was lost"
+  assert_proxy_set_get "$VALKEY_NAMESPACE" "$key:after" "after-failover" \
+    || fail "proxy cannot write after failover"
+  wait_for 180 server_is_replica "$VALKEY_NAMESPACE" "$old_master" \
+    || fail "old master $old_master did not rejoin as a replica"
+}
+
 selected_scenarios() {
   local -a all=("${CORE_SCENARIOS[@]}")
   if [ "$PROFILE" = "extended" ]; then

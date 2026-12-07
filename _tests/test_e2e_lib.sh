@@ -706,6 +706,72 @@ test_install_scenario_retries_transient_proxy_and_metrics() {
   fi
 }
 
+test_auth_rejected_helper() {
+  export FAKE_PING=WRONGPASS
+  if assert_auth_rejected drycc-valkey e2e-admin wrong-password; then
+    ok
+  else
+    bad "WRONGPASS was not recognized as a rejection"
+  fi
+  export FAKE_PING=PONG
+  if assert_auth_rejected drycc-valkey e2e-admin wrong-password; then
+    bad "a PONG was accepted as a rejected credential"
+  else
+    ok
+  fi
+  unset FAKE_PING
+}
+
+test_auth_scenario_wires_acl_and_rejections() {
+  local script="$TEST_DIR/valkey-e2e.sh" needle
+  for needle in \
+    'require_base_install' \
+    '"$VALKEY_USERNAME"' \
+    '--user default' \
+    'assert_auth_rejected'; do
+    if grep -Fq -- "$needle" "$script"; then
+      ok
+    else
+      bad "auth scenario lacks: $needle"
+    fi
+  done
+}
+
+test_failover_scenario_wires_master_change_and_run_id() {
+  local script="$TEST_DIR/valkey-e2e.sh" needle
+  for needle in \
+    'master_pod' \
+    'delete pod "$old_master"' \
+    'wait_master_change' \
+    'wait_statefulset_ready' \
+    'wait_replication' \
+    'assert_proxy_routes_master' \
+    'server_is_replica'; do
+    if grep -Fq -- "$needle" "$script"; then
+      ok
+    else
+      bad "failover scenario lacks: $needle"
+    fi
+  done
+}
+
+test_ensure_client_pod_derives_tag_on_reuse() {
+  local saved_version=${VERSION-}
+  unset VERSION
+  : > "$FAKE_CALLS"
+  : > "$FAKE_CALLS.stdin"
+  if ( ensure_client_pod drycc-valkey ) > /dev/null 2>&1; then
+    if grep -Fq "image: registry.drycc.cc/drycc/valkey:e2e-live" "$FAKE_CALLS.stdin"; then
+      ok
+    else
+      bad "client pod did not use the live StatefulSet image tag"
+    fi
+  else
+    bad "ensure_client_pod failed without VERSION"
+  fi
+  if [ -n "$saved_version" ]; then export VERSION=$saved_version; else unset VERSION; fi
+}
+
 for test in \
   test_require_cmd_reports_missing \
   test_cluster_name_reuse_and_unique \
@@ -722,6 +788,7 @@ for test in \
   test_persistence_fixtures_render_image_and_reset_owned_resources \
   test_valkey_credentials_reads_secret_without_printing \
   test_ensure_client_pod_applies_and_waits \
+  test_ensure_client_pod_derives_tag_on_reuse \
   test_client_valkey_cli_execs_in_client_pod \
   test_proxy_ping_accepts_pong_rejects_error \
   test_proxy_set_get_uses_service_endpoint \
@@ -737,7 +804,10 @@ for test in \
   test_orchestrator_list_core_and_extended \
   test_orchestrator_unknown_scenario_fails_without_cluster \
   test_install_scenario_wires_exact_steps \
-  test_install_scenario_retries_transient_proxy_and_metrics; do
+  test_install_scenario_retries_transient_proxy_and_metrics \
+  test_auth_rejected_helper \
+  test_auth_scenario_wires_acl_and_rejections \
+  test_failover_scenario_wires_master_change_and_run_id; do
   "$test"
 done
 

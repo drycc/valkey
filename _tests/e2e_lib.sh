@@ -351,10 +351,23 @@ wait_statefulset_ready() {
     || fail "expected $replicas Ready drycc-valkey pods in $ns"
 }
 
+# ensure_version_from_statefulset <namespace>: fill VERSION from the installed
+# StatefulSet image when this process did not build the image (reuse runs).
+ensure_version_from_statefulset() {
+  local ns=$1 image
+  [ -n "${VERSION:-}" ] && return 0
+  image=$(kubectl -n "$ns" get statefulset drycc-valkey \
+    -o jsonpath='{.spec.template.spec.containers[0].image}' 2> /dev/null) || image=
+  [ -n "$image" ] || fail "could not derive the installed valkey image tag in $ns"
+  VERSION=${image##*:}
+  export VERSION
+}
+
 # ensure_client_pod <namespace>: a disposable in-cluster valkey-cli client
 # using the same loaded image, so assertions exercise the real Service DNS.
 ensure_client_pod() {
   local ns=$1
+  ensure_version_from_statefulset "$ns"
   # A Pod's image is immutable; an apply alone restarts the container in place
   # while the old Ready condition can still satisfy `kubectl wait`. Delete the
   # owned client pod first so the wait covers the replacement container.
@@ -438,12 +451,20 @@ pod_names() {
     -o jsonpath='{.items[*].metadata.name}' 2> /dev/null
 }
 
+# client_valkey_cli_raw <namespace> <valkey-cli args...>: run valkey-cli in the
+# client pod without any implicit credentials (for auth rejection checks).
+client_valkey_cli_raw() {
+  local ns=$1
+  shift
+  kubectl -n "$ns" exec "$VALKEY_CLIENT_POD" -- init-stack valkey-cli "$@"
+}
+
 # client_valkey_cli <namespace> <valkey-cli args...>: run valkey-cli in the
 # in-cluster client pod with the chart credentials (never printed).
 client_valkey_cli() {
   local ns=$1
   shift
-  kubectl -n "$ns" exec "$VALKEY_CLIENT_POD" -- init-stack valkey-cli \
+  client_valkey_cli_raw "$ns" \
     --user "$VALKEY_USERNAME" -a "$VALKEY_PASSWORD" --no-auth-warning "$@"
 }
 
@@ -554,6 +575,33 @@ quorum_ok() {
   for pod in $(pod_names "$ns"); do
     sentinel_quorum "$ns" "$pod" || return 1
   done
+}
+
+# assert_auth_rejected <namespace> <user> <password>: the proxy must reject the
+# credential pair with an auth error, never PONG. The password is not printed.
+assert_auth_rejected() {
+  local ns=$1 user=$2 password=$3 out
+  out=$(client_valkey_cli_raw "$ns" -h drycc-valkey -p 16379 \
+    --user "$user" -a "$password" --no-auth-warning ping 2>&1) || true
+  case "$out" in
+    *PONG*) return 1 ;;
+  esac
+  printf '%s' "$out" | grep -Eq 'WRONGPASS|AUTH failed|NOAUTH|invalid password'
+}
+
+# require_base_install: core scenarios after install need an existing release.
+require_base_install() {
+  helm status "$VALKEY_RELEASE" -n "$VALKEY_NAMESPACE" > /dev/null 2>&1 \
+    || fail "valkey release is not installed in $VALKEY_NAMESPACE; run install or use E2E_REUSE=1"
+}
+
+# server_is_replica <namespace> <pod>: local server is a slave with link up.
+server_is_replica() {
+  local ns=$1 pod=$2 replication
+  replication=$(pod_valkey_cli "$ns" "$pod" drycc-valkey-server \
+    info replication 2> /dev/null) || return 1
+  printf '%s\n' "$replication" | grep -q '^role:slave' || return 1
+  printf '%s\n' "$replication" | grep -q '^master_link_status:up'
 }
 
 # wait_quorum <namespace> <replicas>: bounded wait for the expected pod count

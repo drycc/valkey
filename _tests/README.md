@@ -40,12 +40,24 @@ Extended (`PROFILE=extended`): appends `scale`, `upgrade`, `force-failover`.
 assert the proxy `PING`/`SET`/`GET`, Sentinel quorum, one replicated master,
 proxy `run_id` routing and `redis_up 1`.
 
+`auth`: the chart ACL user and the `default` user both PING through
+`drycc-valkey:16379`; a wrong password and an unknown user are rejected with an
+auth error (never `PONG`). Credentials are never printed.
+
+`failover`: write a key, gracefully delete the current master (preStop
+controlled failover), wait for Sentinel to promote a different pod, then assert
+StatefulSet readiness, quorum, replication, proxy `run_id` routing, the key
+still reads, new writes succeed and the old master rejoins as a replica.
+
 ### Verification evidence
 
 - 2026-12-07, kind v0.32.0, helm v4.2.0, podman 5.8.1, kubectl v1.36.1,
   node `kindest/node:v1.36.1`, rootless podman on cgroup v2.
 - `E2E_REUSE=1 CODENAME=trixie E2E_ONLY=install _tests/valkey-e2e.sh`:
   `PASS install` on the dev cluster `drycc-valkey-e2e-dev`.
+- `E2E_ONLY=auth`: `PASS auth`.
+- `E2E_ONLY=failover`: `PASS failover`; Sentinel promoted
+  `drycc-valkey-1` after deleting `drycc-valkey-2`.
 
 ### Harness unit tests
 
