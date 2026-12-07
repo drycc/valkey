@@ -13,10 +13,10 @@
 #   VERSION                valkey image tag built and installed
 #                          (default: e2e-<git short sha>-<epoch>)
 #   CODENAME               base image codename for make podman-build
-#                          (default: trixie; Woodpecker injects the CI value)
+#                          (required; Woodpecker injects it; no default)
 #   DEV_REGISTRY           registry for the built tag and the chart's
-#                          imageRegistry (default: registry.drycc.cc;
-#                          Woodpecker injects the CI value)
+#                          imageRegistry (required; Woodpecker injects it;
+#                          no default)
 #
 # Scenario names use hyphens everywhere the user sees them; they map to
 # scenario_<underscored> shell functions below.
@@ -357,6 +357,7 @@ main() {
     fi
   done < <(selected_scenarios)
 
+  require_dev_registry
   prepare_environment
 
   while IFS= read -r scenario; do

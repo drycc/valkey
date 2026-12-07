@@ -214,6 +214,9 @@ EOF
 chmod +x "$E2E_TMP/bin/"*
 # shellcheck source=/dev/null
 source "$TEST_DIR/e2e_lib.sh"
+# Test fixture only: the harness itself requires Woodpecker to inject
+# DEV_REGISTRY and has no default.
+export DEV_REGISTRY=registry.drycc.cc
 VALKEY_USERNAME="e2e-admin"
 # shellcheck disable=SC2016  # the test password deliberately contains $
 VALKEY_PASSWORD='p&*$s'
@@ -425,7 +428,9 @@ test_setup_kind_sets_podman_provider() {
 
 test_build_and_load_uses_exact_commit_tag() {
   local saved_version=${VERSION-} saved_codename=${CODENAME-} tag
-  unset VERSION CODENAME
+  unset VERSION
+  CODENAME="bookworm"
+  export CODENAME
   CLUSTER="e2e-test-cluster"
   : > "$FAKE_CALLS"
   : > "$FAKE_CALLS.stdin"
@@ -438,13 +443,44 @@ test_build_and_load_uses_exact_commit_tag() {
     else
       bad "VERSION was '$tag'"
     fi
-    assert_called "make -C $REPO_ROOT podman-build DRYCC_REGISTRY=registry.drycc.cc VERSION=$tag CODENAME=trixie"
+    assert_called "make -C $REPO_ROOT podman-build DRYCC_REGISTRY=registry.drycc.cc VERSION=$tag CODENAME=bookworm"
     assert_called "podman save --format docker-archive -o $E2E_TMP/registry.drycc.cc_drycc_valkey_$tag.tar"
     assert_called "kind load image-archive $E2E_TMP/registry.drycc.cc_drycc_valkey_$tag.tar --name $CLUSTER"
     assert_called "podman exec $CLUSTER-control-plane crictl images"
   fi
   if [ -n "$saved_version" ]; then export VERSION=$saved_version; else unset VERSION; fi
   if [ -n "$saved_codename" ]; then export CODENAME=$saved_codename; else unset CODENAME; fi
+}
+
+test_build_and_load_requires_codename() {
+  local saved_version=${VERSION-} saved_codename=${CODENAME-}
+  unset VERSION CODENAME
+  CLUSTER="e2e-test-cluster"
+  : > "$FAKE_CALLS"
+  if expect_failure build_and_load; then
+    refute_called "podman-build"
+  else
+    bad "build_and_load accepted a missing CODENAME"
+  fi
+  if [ -n "$saved_version" ]; then export VERSION=$saved_version; else unset VERSION; fi
+  if [ -n "$saved_codename" ]; then export CODENAME=$saved_codename; else unset CODENAME; fi
+}
+
+test_build_and_load_requires_dev_registry() {
+  local saved_version=${VERSION-} saved_codename=${CODENAME-} saved_dev=${DEV_REGISTRY-}
+  unset VERSION DEV_REGISTRY
+  CODENAME="bookworm"
+  export CODENAME
+  CLUSTER="e2e-test-cluster"
+  : > "$FAKE_CALLS"
+  if expect_failure build_and_load; then
+    refute_called "podman-build"
+  else
+    bad "build_and_load accepted a missing DEV_REGISTRY"
+  fi
+  if [ -n "$saved_version" ]; then export VERSION=$saved_version; else unset VERSION; fi
+  if [ -n "$saved_codename" ]; then export CODENAME=$saved_codename; else unset CODENAME; fi
+  if [ -n "$saved_dev" ]; then export DEV_REGISTRY=$saved_dev; else unset DEV_REGISTRY; fi
 }
 
 test_build_and_load_honors_version_and_codename() {
@@ -479,8 +515,10 @@ test_install_chart_exact_command() {
 }
 
 test_build_and_load_honors_dev_registry() {
-  local saved_version=${VERSION-} saved_dev=${DEV_REGISTRY-} tag
+  local saved_version=${VERSION-} saved_dev=${DEV_REGISTRY-} saved_codename=${CODENAME-} tag
   unset VERSION
+  CODENAME="bookworm"
+  export CODENAME
   export DEV_REGISTRY=registry.example.test
   export FAKE_IMAGE_REPO=registry.example.test/drycc/valkey
   CLUSTER="e2e-test-cluster"
@@ -489,12 +527,13 @@ test_build_and_load_honors_dev_registry() {
     bad "build_and_load failed with DEV_REGISTRY"
   else
     tag=${VERSION:-}
-    assert_called "make -C $REPO_ROOT podman-build DRYCC_REGISTRY=registry.example.test VERSION=$tag CODENAME=trixie"
+    assert_called "make -C $REPO_ROOT podman-build DRYCC_REGISTRY=registry.example.test VERSION=$tag CODENAME=bookworm"
     assert_called "podman save --format docker-archive -o $E2E_TMP/registry.example.test_drycc_valkey_$tag.tar"
     assert_called "podman exec $CLUSTER-control-plane crictl images"
   fi
   if [ -n "$saved_version" ]; then export VERSION=$saved_version; else unset VERSION; fi
   if [ -n "$saved_dev" ]; then export DEV_REGISTRY=$saved_dev; else unset DEV_REGISTRY; fi
+  if [ -n "$saved_codename" ]; then export CODENAME=$saved_codename; else unset CODENAME; fi
   unset FAKE_IMAGE_REPO
 }
 
@@ -595,6 +634,40 @@ test_valkey_credentials_reads_secret_without_printing() {
     ok
   fi
   unset FAKE_SECRET_USERNAME_B64 FAKE_SECRET_PASSWORD_B64
+}
+
+test_ensure_client_pod_requires_dev_registry() {
+  local tmpdir="$E2E_TMP/client-no-dev"
+  mkdir -p "$tmpdir"
+  : > "$FAKE_CALLS"
+  if (
+    E2E_TMP=$tmpdir
+    unset DEV_REGISTRY
+    ensure_client_pod drycc-valkey
+  ) > /dev/null 2>&1; then
+    bad "ensure_client_pod accepted a missing DEV_REGISTRY"
+  else
+    ok
+  fi
+  refute_called "kubectl apply"
+}
+
+test_orchestrator_requires_dev_registry() {
+  local child="$E2E_TMP/orchestrator-no-dev"
+  mkdir -p "$child"
+  : > "$FAKE_CALLS"
+  if (
+    E2E_TMP=$child
+    unset DEV_REGISTRY
+    CODENAME="bookworm"
+    bash "$TEST_DIR/valkey-e2e.sh" --only auth
+  ) > /dev/null 2>&1; then
+    bad "the orchestrator accepted a missing DEV_REGISTRY"
+  else
+    ok
+  fi
+  refute_called "kind create cluster"
+  refute_called "kubectl apply"
 }
 
 test_ensure_client_pod_applies_and_waits() {
@@ -1175,6 +1248,8 @@ for test in \
   test_setup_kind_rejects_helm_v2 \
   test_setup_kind_sets_podman_provider \
   test_build_and_load_uses_exact_commit_tag \
+  test_build_and_load_requires_codename \
+  test_build_and_load_requires_dev_registry \
   test_build_and_load_honors_version_and_codename \
   test_build_and_load_honors_dev_registry \
   test_install_chart_exact_command \
@@ -1184,6 +1259,8 @@ for test in \
   test_persistence_fixtures_render_image_and_reset_owned_resources \
   test_valkey_credentials_reads_secret_without_printing \
   test_ensure_client_pod_applies_and_waits \
+  test_ensure_client_pod_requires_dev_registry \
+  test_orchestrator_requires_dev_registry \
   test_ensure_client_pod_derives_tag_on_reuse \
   test_client_valkey_cli_execs_in_client_pod \
   test_proxy_ping_accepts_pong_rejects_error \

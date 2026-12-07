@@ -23,11 +23,11 @@ authentication behavior.
 ### Running
 
 ```bash
-make test-e2e             # PROFILE=core
-make test-e2e-extended    # PROFILE=extended
+CODENAME=your-codename DEV_REGISTRY=your-registry make test-e2e             # PROFILE=core
+CODENAME=your-codename DEV_REGISTRY=your-registry make test-e2e-extended    # PROFILE=extended
 _tests/valkey-e2e.sh --list
-_tests/valkey-e2e.sh --only install
-PROFILE=extended _tests/valkey-e2e.sh --only force-failover
+CODENAME=your-codename DEV_REGISTRY=your-registry _tests/valkey-e2e.sh --only install
+CODENAME=your-codename DEV_REGISTRY=your-registry PROFILE=extended _tests/valkey-e2e.sh --only force-failover
 ```
 
 A fresh run creates its own `drycc-valkey-e2e-<pid>-<epoch>` cluster and
@@ -54,8 +54,9 @@ python3, curl, and nested-container support.
 - `kind` runs on podman (`KIND_EXPERIMENTAL_PROVIDER=podman`) and rootless
   podman needs cgroup v2 with user delegation.
 - `make podman-build` can pull `registry.drycc.cc/drycc/base:${CODENAME}`.
-- `DEV_REGISTRY` and `CODENAME` may be injected by Woodpecker; the harness
-  uses them for the built image tag and the chart's `imageRegistry`.
+- `DEV_REGISTRY` and `CODENAME` are injected by Woodpecker and are required;
+  there are no defaults. The harness uses them for the built image tag and the
+  chart's `imageRegistry`.
 - `helm dependency build` can pull the `common` chart from
   `oci://registry.drycc.cc/drycc/charts`.
 
@@ -140,8 +141,9 @@ Extended scenarios (each starts with the base install):
 ### Verification evidence
 
 - 2026-12-07, kind v0.32.0, helm v4.2.0, podman 5.8.1, kubectl v1.36.1,
-  node `kindest/node:v1.36.1`, rootless podman on cgroup v2.
-- `E2E_REUSE=1 CODENAME=trixie E2E_ONLY=install _tests/valkey-e2e.sh`:
+  node `kindest/node:v1.36.1`, rootless podman on cgroup v2. All real runs
+  received both `CODENAME` and `DEV_REGISTRY` (Woodpecker-style injection).
+- `E2E_REUSE=1 DEV_REGISTRY=<registry> CODENAME=<codename> E2E_ONLY=install _tests/valkey-e2e.sh`:
   `PASS install` on the dev cluster `drycc-valkey-e2e-dev`.
 - `E2E_ONLY=auth`: `PASS auth`.
 - `E2E_ONLY=failover`: `PASS failover`; Sentinel promoted
@@ -164,7 +166,7 @@ Extended scenarios (each starts with the base install):
   `make test-e2e` 4/4 on a fresh cluster, and `scale`, `upgrade`,
   `force-failover` each `PASS` on the reused dev cluster.
 - `CODENAME`/`DEV_REGISTRY` self-check: `E2E_REUSE=1
-  DEV_REGISTRY=registry.drycc.cc CODENAME=trixie E2E_ONLY=install` → `PASS
+  DEV_REGISTRY=<registry> CODENAME=<codename> E2E_ONLY=install` → `PASS
   install` with the chart using the injected registry.
 
 ### Harness unit tests
@@ -185,8 +187,9 @@ image is pulled.
 - `E2E_ONLY=<scenario>` — run one scenario.
 - `VERSION` — image tag built and installed (default:
   `e2e-<git short sha>-<epoch>`).
-- `CODENAME` — base image codename for `make podman-build` (default:
-  `trixie`; Woodpecker injects the CI value).
-- `DEV_REGISTRY` — image registry used for the built tag and the chart's
-  `imageRegistry` (default: `registry.drycc.cc`; Woodpecker injects the CI
-  value). It is not restricted to a fixed value.
+- `CODENAME` — base image codename for `make podman-build` (**required**;
+  Woodpecker injects it). There is no default; `build_and_load` fails without
+  it.
+- `DEV_REGISTRY` — image registry for the built tag and the chart's
+  `imageRegistry` (**required**; Woodpecker injects it). There is no default;
+  `build_and_load` fails without it.

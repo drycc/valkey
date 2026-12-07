@@ -102,10 +102,17 @@ METRICS_PORT_FORWARD_PID=
 VALKEY_USERNAME=${VALKEY_USERNAME:-}
 VALKEY_PASSWORD=${VALKEY_PASSWORD:-}
 
-# Woodpecker injects DEV_REGISTRY; use it for both the built image tag and the
-# chart's imageRegistry so preloaded images always match the rendered pod.
+# Woodpecker injects DEV_REGISTRY; it is required with no default, and is used
+# for both the built image tag and the chart's imageRegistry so preloaded
+# images always match the rendered pod.
+require_dev_registry() {
+  if [ -z "${DEV_REGISTRY:-}" ]; then
+    fail "DEV_REGISTRY must be set (Woodpecker injects it); there is no default"
+  fi
+}
+
 valkey_registry() {
-  printf '%s' "${DEV_REGISTRY:-registry.drycc.cc}"
+  printf '%s' "$DEV_REGISTRY"
 }
 
 valkey_image_repo() {
@@ -265,6 +272,10 @@ assert_preloaded_images() {
 # traceable to the commit) and is exported for the chart's --set imageTag.
 build_and_load() {
   require_cmd make git
+  if [ -z "${CODENAME:-}" ]; then
+    fail "CODENAME must be set (Woodpecker injects it); there is no default"
+  fi
+  require_dev_registry
   local registry image
   registry=$(valkey_registry)
   image=$(valkey_image_repo)
@@ -272,7 +283,7 @@ build_and_load() {
   export VERSION
   log "build valkey image $image:$VERSION (registry $registry)"
   make -C "$REPO_ROOT" podman-build \
-    DRYCC_REGISTRY="$registry" VERSION="$VERSION" CODENAME="${CODENAME:-trixie}"
+    DRYCC_REGISTRY="$registry" VERSION="$VERSION" CODENAME="$CODENAME"
   kind_load_image "$image:$VERSION" \
     || fail "could not preload $image:$VERSION into kind"
   assert_preloaded_images "$image:$VERSION"
@@ -281,6 +292,7 @@ build_and_load() {
 # ensure_image: reuse an already-loaded tag when possible (a reused cluster or
 # a previous scenario), otherwise build the current commit.
 ensure_image() {
+  require_dev_registry
   local image repo
   repo=$(valkey_image_repo)
   if [ -n "${VERSION:-}" ] && image_present_in_cluster "$repo:$VERSION"; then
@@ -306,6 +318,7 @@ ensure_image() {
 install_chart() {
   local ns=$1 values=$2
   shift 2
+  require_dev_registry
   local tag=${VERSION:?VERSION is not set; build_and_load or ensure_image must run first}
   local registry
   registry=$(valkey_registry)
@@ -327,6 +340,7 @@ install_chart() {
 upgrade_chart() {
   local ns=$1 values=$2
   shift 2
+  require_dev_registry
   local tag=${VERSION:-} image
   if [ -z "$tag" ]; then
     image=$(kube -n "$ns" get statefulset drycc-valkey \
@@ -365,6 +379,7 @@ ensure_base_install() {
 # apply_persistence_fixtures: render the built image into the PV/prepare Job
 # manifest, apply it, and wait for the hostPath ownership prep to finish.
 apply_persistence_fixtures() {
+  require_dev_registry
   local rendered="$E2E_TMP/persistent-volumes.yaml"
   local tag=${VERSION:?VERSION is not set; ensure_image must run first}
   sed "s|__VALKEY_IMAGE__|$(valkey_image_repo):$tag|g" \
@@ -416,6 +431,7 @@ pv_absent() {
 # in _tests/README.md and is not masked by keeping stale configs.
 reset_persisted_config() {
   local ns=$1
+  require_dev_registry
   local job=valkey-e2e-reset-config
   local tag=${VERSION:?VERSION is not set; ensure_image must run first}
   kube -n "$ns" delete job "$job" --ignore-not-found --wait=true
@@ -510,6 +526,7 @@ ensure_version_from_statefulset() {
 # using the same loaded image, so assertions exercise the real Service DNS.
 ensure_client_pod() {
   local ns=$1
+  require_dev_registry
   ensure_version_from_statefulset "$ns"
   # A Pod's image is immutable; an apply alone restarts the container in place
   # while the old Ready condition can still satisfy `kubectl wait`. Force-delete

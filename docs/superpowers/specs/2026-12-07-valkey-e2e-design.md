@@ -47,7 +47,7 @@ Registry 和 Database 的同级套件都证明了这类缺陷只有真实集群�
 
 ## 6. 约束
 
-- 镜像由当前 commit 构建：`make podman-build DRYCC_REGISTRY=${DEV_REGISTRY} VERSION=<e2e-tag> CODENAME=${CODENAME}`，然后 `podman save --format docker-archive` + `kind load image-archive` 预加载。`DEV_REGISTRY` 与 `CODENAME` 都由 Woodpecker 注入，不限定为固定值；Chart 通过 `--set imageRegistry=$DEV_REGISTRY` 使用同一 registry（`imageOrg` 仍为 `drycc`），并传 `--set imageTag=$VERSION --set imagePullPolicy=IfNotPresent`。
+- 镜像由当前 commit 构建：`make podman-build DRYCC_REGISTRY=${DEV_REGISTRY} VERSION=<e2e-tag> CODENAME=${CODENAME}`，然后 `podman save --format docker-archive` + `kind load image-archive` 预加载。`CODENAME` 和 `DEV_REGISTRY` 都由 Woodpecker 注入，必填且没有默认值，不限定为固定值；Chart 通过 `--set imageRegistry=$DEV_REGISTRY` 使用同一 registry（`imageOrg` 仍为 `drycc`），并传 `--set imageTag=$VERSION --set imagePullPolicy=IfNotPresent`。
 - Chart 依赖 `common ~1.1.6`（`oci://registry.drycc.cc/drycc/charts`），安装前必须 `helm dependency build`；生成的 `Chart.lock`、`charts/common` 应被 gitignore。
 - Chart 的 `volumeClaimTemplates` 只在 `persistence.enabled=true` 时渲染。kind 没有默认 StorageClass，E2E 用三个静态 `hostPath` PV（`storageClassName: valkey-e2e-local`）绑定 PVC，不引入动态 provisioner 镜像。
 - StatefulSet 的 `spec.volumeClaimTemplates` 是不可变字段，不能从 `persistence.enabled=false` 的 release 升级得到；持久化场景必须用新的 release/namespace 首次安装。
@@ -199,7 +199,7 @@ Bash 负责编排；API 断言用 `kubectl exec ... init-stack valkey-cli`；HTT
   - `test-e2e-extended: _tests/valkey-e2e.sh`（`PROFILE=extended`）
   - `SHELL_SCRIPTS` 增加 `_tests/*.sh`，让 shellcheck 覆盖新脚本；不把 e2e 加进现有 `test` 目标。
 - 本地开发：`make test-e2e`、`E2E_REUSE=1 make test-e2e`、`E2E_ONLY=failover PROFILE=core _tests/valkey-e2e.sh`、`E2E_KEEP=1`。
-- 环境变量：`PROFILE=core|extended`、`E2E_REUSE=1`、`E2E_KEEP=1`、`E2E_ONLY=<scenario>`、`VERSION`、`CODENAME`（默认 `trixie`）、`DEV_REGISTRY`（默认 `registry.drycc.cc`，同时用于镜像 tag 和 Chart `imageRegistry`）。
+- 环境变量：`PROFILE=core|extended`、`E2E_REUSE=1`、`E2E_KEEP=1`、`E2E_ONLY=<scenario>`、`VERSION`、`CODENAME`（必填，由 Woodpecker 注入，无默认值）、`DEV_REGISTRY`（必填，由 Woodpecker 注入，无默认值，同时用于镜像 tag 和 Chart `imageRegistry`）。
 
 ## 9. 本设计做出的决定
 
@@ -229,7 +229,7 @@ Bash 负责编排；API 断言用 `kubectl exec ... init-stack valkey-cli`；HTT
 
 ## 11. 风险
 
-- **镜像构建与 OCI 依赖**：`make podman-build` 需要 Woodpecker 注入的 `CODENAME` 基镜像、`DEV_REGISTRY` 和 `common` Chart 的网络访问；失败应在前置阶段明确报错。
+- **镜像构建与 OCI 依赖**：`make podman-build` 需要 Woodpecker 注入的 `CODENAME` 基镜像、`DEV_REGISTRY`（两者必填、无默认值）和 `common` Chart 的网络访问；失败应在前置阶段明确报错。
 - **强制切换较慢**：生产 `down-after` 60 秒，扩展场景可能耗时 3-4 分钟；只放非 PR 档。
 - **PVC 绑定依赖静态 PV**：PV 名称/class/容量必须与 `values-persistence.yaml` 一致；准备 Job 必须早于 Chart 安装；持久化 release 必须在独立 namespace 首次安装，不能通过升级默认 release 启用。
 - **kind 单节点**：Pod 被驱逐/重建都在同一节点，无法验证跨节点反亲和；这是刻意的单节点 fixture。
