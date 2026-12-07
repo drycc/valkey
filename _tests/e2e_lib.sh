@@ -355,6 +355,10 @@ wait_statefulset_ready() {
 # using the same loaded image, so assertions exercise the real Service DNS.
 ensure_client_pod() {
   local ns=$1
+  # A Pod's image is immutable; an apply alone restarts the container in place
+  # while the old Ready condition can still satisfy `kubectl wait`. Delete the
+  # owned client pod first so the wait covers the replacement container.
+  kubectl -n "$ns" delete pod "$VALKEY_CLIENT_POD" --ignore-not-found --wait=true
   kubectl apply -n "$ns" -f - << EOF
 apiVersion: v1
 kind: Pod
@@ -452,12 +456,20 @@ pod_valkey_cli() {
     --user "$VALKEY_USERNAME" -a "$VALKEY_PASSWORD" --no-auth-warning "$@"
 }
 
+# proxy_valkey_cli <namespace> <valkey-cli args...>: run valkey-cli in the
+# client pod against the headless Service's HAProxy port.
+proxy_valkey_cli() {
+  local ns=$1
+  shift
+  client_valkey_cli "$ns" -h drycc-valkey -p 16379 "$@"
+}
+
 # sentinel_master <namespace> <pod>: the announce hostname Sentinel reports.
 sentinel_master() {
   local ns=$1 pod=$2 host
   host=$(pod_valkey_cli "$ns" "$pod" drycc-valkey-sentinel \
     -p 26379 sentinel get-master-addr-by-name drycc 2> /dev/null \
-    | sed -n '1p' | tr -d '\r') || return 1
+    | awk 'NF { print; exit }' | tr -d '\r') || return 1
   case "$host" in
     drycc-valkey-*.drycc-valkey) printf '%s' "$host" ;;
     *) return 1 ;;
@@ -475,7 +487,7 @@ sentinel_quorum() {
 server_role() {
   local ns=$1 pod=$2 role
   role=$(pod_valkey_cli "$ns" "$pod" drycc-valkey-server role 2> /dev/null \
-    | sed -n '1p' | tr -d '\r') || return 1
+    | awk 'NF { print; exit }' | tr -d '\r') || return 1
   case "$role" in
     master | slave) printf '%s' "$role" ;;
     *) return 1 ;;
@@ -492,7 +504,7 @@ server_run_id() {
 # proxy_run_id <namespace>: the run_id reached through drycc-valkey:16379.
 proxy_run_id() {
   local ns=$1
-  client_valkey_cli "$ns" -h drycc-valkey -p 16379 info server 2> /dev/null \
+  proxy_valkey_cli "$ns" info server 2> /dev/null \
     | sed -n 's/^run_id:\([0-9a-f]*\).*/\1/p' | tr -d '\r'
 }
 
@@ -516,21 +528,21 @@ master_pod() {
 # assert_proxy_ping <namespace>: PING through the headless Service proxy.
 assert_proxy_ping() {
   local ns=$1 out
-  out=$(client_valkey_cli "$ns" ping 2> /dev/null | tr -d '\r\n') || return 1
+  out=$(proxy_valkey_cli "$ns" ping 2> /dev/null | tr -d '\r\n') || return 1
   [ "$out" = "PONG" ]
 }
 
 # assert_key_value <namespace> <key> <value>: read through the proxy.
 assert_key_value() {
   local ns=$1 key=$2 value=$3 out
-  out=$(client_valkey_cli "$ns" get "$key" 2> /dev/null | tr -d '\r\n') || return 1
+  out=$(proxy_valkey_cli "$ns" get "$key" 2> /dev/null | tr -d '\r\n') || return 1
   [ "$out" = "$value" ]
 }
 
 # assert_proxy_set_get <namespace> <key> <value>: write then read back.
 assert_proxy_set_get() {
   local ns=$1 key=$2 value=$3 out
-  out=$(client_valkey_cli "$ns" set "$key" "$value" 2> /dev/null \
+  out=$(proxy_valkey_cli "$ns" set "$key" "$value" 2> /dev/null \
     | tr -d '\r\n') || return 1
   [ "$out" = "OK" ] || return 1
   assert_key_value "$ns" "$key" "$value"

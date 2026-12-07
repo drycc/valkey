@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Valkey component E2E orchestrator (kind).
+#
+# Usage:
+#   _tests/valkey-e2e.sh --list
+#   _tests/valkey-e2e.sh [--only <scenario>]
+#
+# Environment:
+#   PROFILE=core|extended  scenario profile (default: core)
+#   E2E_REUSE=1            reuse a fixed kind cluster for development
+#   E2E_KEEP=1             keep the cluster and artifacts after the run
+#   E2E_ONLY=<scenario>    run one scenario
+#   VERSION                valkey image tag built and installed
+#                          (default: e2e-<git short sha>-<epoch>)
+#   CODENAME               base image codename for make podman-build
+#                          (default: trixie)
+#
+# Scenario names use hyphens everywhere the user sees them; they map to
+# scenario_<underscored> shell functions below.
+set -Eeuo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/e2e_lib.sh"
+
+PROFILE=${PROFILE:-core}
+E2E_REUSE=${E2E_REUSE:-0}
+E2E_KEEP=${E2E_KEEP:-0}
+E2E_ONLY=${E2E_ONLY:-}
+export REPO_ROOT
+export PROFILE E2E_REUSE E2E_KEEP E2E_ONLY
+
+CLUSTER=${CLUSTER:-$(e2e_cluster_name)}
+if [ "$E2E_REUSE" = "1" ]; then
+  mkdir -p "$HOME/.cache/drycc-valkey-e2e"
+  export KUBECONFIG=${KUBECONFIG:-$HOME/.cache/drycc-valkey-e2e/kubeconfig-$CLUSTER}
+else
+  export KUBECONFIG=${KUBECONFIG:-$E2E_TMP/kubeconfig}
+fi
+export CLUSTER KUBECONFIG
+export PATH="$E2E_TMP/bin:$PATH"
+
+# Scenario registry. `install` builds and preloads the current image, installs
+# the chart and asserts the core contract: 3 Ready pods, chart credentials,
+# proxy PING/SET/GET, Sentinel quorum, replication, proxy routing and metrics.
+CORE_SCENARIOS=(install auth failover persistence)
+EXTENDED_SCENARIOS=(scale upgrade force-failover)
+
+scenario_install() {
+  build_and_load
+  install_chart "$VALKEY_NAMESPACE" "$REPO_ROOT/_tests/values.yaml"
+  wait_statefulset_ready "$VALKEY_NAMESPACE" 3
+  ensure_client_pod "$VALKEY_NAMESPACE"
+  valkey_credentials "$VALKEY_NAMESPACE"
+
+  log "assert the proxy answers PING and SET/GET with the chart credentials"
+  wait_for 120 assert_proxy_ping "$VALKEY_NAMESPACE" \
+    || fail "proxy PING failed with the chart credentials"
+  assert_proxy_set_get "$VALKEY_NAMESPACE" "install:probe" "ok" \
+    || fail "proxy SET/GET failed"
+
+  log "assert Sentinel quorum and exactly one replicated master"
+  wait_quorum "$VALKEY_NAMESPACE" 3 \
+    || fail "Sentinel quorum did not converge"
+  wait_replication "$VALKEY_NAMESPACE" 3 \
+    || fail "replication did not converge"
+
+  log "assert the proxy routes to the Sentinel master"
+  assert_proxy_routes_master "$VALKEY_NAMESPACE" \
+    || fail "proxy does not route to the Sentinel master"
+
+  log "assert redis_exporter reports redis_up 1"
+  port_forward_metrics "$VALKEY_NAMESPACE"
+  wait_for 60 assert_metrics_up \
+    || fail "redis_exporter /metrics did not report redis_up 1"
+}
+
+selected_scenarios() {
+  local -a all=("${CORE_SCENARIOS[@]}")
+  if [ "$PROFILE" = "extended" ]; then
+    all+=("${EXTENDED_SCENARIOS[@]}")
+  fi
+  if [ -n "$E2E_ONLY" ]; then
+    printf '%s\n' "$E2E_ONLY"
+    return
+  fi
+  printf '%s\n' "${all[@]}"
+}
+
+run_scenario() {
+  local name=$1
+  local function_name="scenario_${name//-/_}"
+  if ! declare -F "$function_name" > /dev/null; then
+    fail "unknown scenario: $name"
+  fi
+  log "scenario $name"
+  "$function_name"
+  log "PASS $name"
+}
+
+main() {
+  if [ "${1:-}" = "--list" ]; then
+    selected_scenarios
+    # --list never creates a cluster; drop only a temp dir this run owns.
+    if [ "${E2E_TMP_OWNED:-0}" = "1" ]; then
+      rm -rf "$E2E_TMP"
+    fi
+    return
+  fi
+  if [ "${1:-}" = "--only" ]; then
+    E2E_ONLY=${2:?scenario name required}
+    export E2E_ONLY
+  fi
+
+  trap cleanup EXIT
+  # dump_diagnostics disables errexit while collecting; exit immediately so
+  # a failing command cannot let the run continue past the first failure.
+  trap 'dump_diagnostics; exit 1' ERR
+
+  local scenario
+  while IFS= read -r scenario; do
+    [ -n "$scenario" ] || continue
+    if ! declare -F "scenario_${scenario//-/_}" > /dev/null; then
+      fail "unknown scenario: $scenario"
+    fi
+  done < <(selected_scenarios)
+
+  prepare_environment
+
+  while IFS= read -r scenario; do
+    [ -n "$scenario" ] || continue
+    run_scenario "$scenario"
+  done < <(selected_scenarios)
+}
+
+main "$@"

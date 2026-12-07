@@ -30,6 +30,23 @@ The suite is not implemented yet beyond the lifecycle library; see
 - `helm dependency build` can pull the `common` chart from
   `oci://registry.drycc.cc/drycc/charts`.
 
+### Scenarios
+
+Core (`PROFILE=core`): `install`, `auth`, `failover`, `persistence`.
+Extended (`PROFILE=extended`): appends `scale`, `upgrade`, `force-failover`.
+
+`install`: build and preload the current commit's image, install the chart in
+`drycc-valkey`, wait for 3 Ready pods, create the in-cluster client Pod, then
+assert the proxy `PING`/`SET`/`GET`, Sentinel quorum, one replicated master,
+proxy `run_id` routing and `redis_up 1`.
+
+### Verification evidence
+
+- 2026-12-07, kind v0.32.0, helm v4.2.0, podman 5.8.1, kubectl v1.36.1,
+  node `kindest/node:v1.36.1`, rootless podman on cgroup v2.
+- `E2E_REUSE=1 CODENAME=trixie E2E_ONLY=install _tests/valkey-e2e.sh`:
+  `PASS install` on the dev cluster `drycc-valkey-e2e-dev`.
+
 ### Harness unit tests
 
 ```bash

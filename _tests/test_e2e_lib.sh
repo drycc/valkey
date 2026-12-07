@@ -103,7 +103,7 @@ if [[ "$*" == *"init-stack valkey-cli"* ]]; then
   fi
   case "$*" in
     *" sentinel get-master-addr-by-name"*)
-      printf '%s\n6379\n' "${FAKE_SENTINEL_MASTER:-drycc-valkey-0.drycc-valkey}"
+      printf '\n%s\n6379\n' "${FAKE_SENTINEL_MASTER:-drycc-valkey-0.drycc-valkey}"
       exit 0
       ;;
     *" sentinel ckquorum"*)
@@ -136,9 +136,9 @@ if [[ "$*" == *"init-stack valkey-cli"* ]]; then
     *" role")
       if [ "$ordinal" = "${FAKE_MASTER_ORDINAL:-0}" ] \
         || { [ "${FAKE_EXTRA_MASTER:-0}" = 1 ] && [ "$ordinal" = 1 ]; }; then
-        printf 'master\n'
+        printf '\nmaster\n'
       else
-        printf 'slave\n'
+        printf '\nslave\n'
       fi
       exit 0
       ;;
@@ -485,7 +485,9 @@ test_ensure_client_pod_applies_and_waits() {
   if ! ensure_client_pod drycc-valkey > /dev/null 2>&1; then
     bad "ensure_client_pod failed"
   else
-    assert_called "kubectl apply -n drycc-valkey -f -"
+    assert_called "kubectl -n drycc-valkey delete pod drycc-valkey-e2e-client --ignore-not-found --wait=true"
+    assert_order "kubectl -n drycc-valkey delete pod drycc-valkey-e2e-client --ignore-not-found --wait=true" \
+      "kubectl apply -n drycc-valkey -f -"
     assert_called "kubectl -n drycc-valkey wait --for=condition=Ready pod/drycc-valkey-e2e-client --timeout=10s"
     if grep -Fq "image: registry.drycc.cc/drycc/valkey:e2e-x" "$FAKE_CALLS.stdin" \
       && grep -Fq "imagePullPolicy: IfNotPresent" "$FAKE_CALLS.stdin"; then
@@ -507,10 +509,25 @@ test_client_valkey_cli_execs_in_client_pod() {
 
 test_proxy_ping_accepts_pong_rejects_error() {
   export FAKE_PING=PONG
+  : > "$FAKE_CALLS"
   if assert_proxy_ping drycc-valkey; then ok; else bad "PONG was rejected"; fi
+  assert_called "kubectl -n drycc-valkey exec drycc-valkey-e2e-client -- init-stack valkey-cli --user e2e-admin -a $VALKEY_PASSWORD --no-auth-warning -h drycc-valkey -p 16379 ping"
   export FAKE_PING=WRONGPASS
   if assert_proxy_ping drycc-valkey; then bad "WRONGPASS was accepted"; else ok; fi
   unset FAKE_PING
+}
+
+test_proxy_set_get_uses_service_endpoint() {
+  export FAKE_VALUE=ok
+  : > "$FAKE_CALLS"
+  if assert_proxy_set_get drycc-valkey probe ok; then
+    ok
+  else
+    bad "proxy SET/GET failed"
+  fi
+  assert_called "kubectl -n drycc-valkey exec drycc-valkey-e2e-client -- init-stack valkey-cli --user e2e-admin -a $VALKEY_PASSWORD --no-auth-warning -h drycc-valkey -p 16379 set probe ok"
+  assert_called "kubectl -n drycc-valkey exec drycc-valkey-e2e-client -- init-stack valkey-cli --user e2e-admin -a $VALKEY_PASSWORD --no-auth-warning -h drycc-valkey -p 16379 get probe"
+  unset FAKE_VALUE
 }
 
 test_master_pod_requires_exactly_one_master() {
@@ -615,13 +632,77 @@ test_helpers_never_print_password() {
     {
       assert_proxy_ping drycc-valkey
       master_pod drycc-valkey
-      wait_replication drycc-valkey 3
+      replication_ok drycc-valkey
     } 2>&1
   ) || true
   if [[ "$output" != *"$VALKEY_PASSWORD"* ]]; then
     ok
   else
     bad "a helper printed the password"
+  fi
+}
+
+test_orchestrator_list_core_and_extended() {
+  local core extended
+  core=$(PROFILE=core bash "$TEST_DIR/valkey-e2e.sh" --list || true)
+  if [ "$core" = $'install\nauth\nfailover\npersistence' ]; then
+    ok
+  else
+    bad "core --list was: $core"
+  fi
+  extended=$(PROFILE=extended bash "$TEST_DIR/valkey-e2e.sh" --list || true)
+  if [ "$extended" = $'install\nauth\nfailover\npersistence\nscale\nupgrade\nforce-failover' ]; then
+    ok
+  else
+    bad "extended --list was: $extended"
+  fi
+}
+
+test_orchestrator_unknown_scenario_fails_without_cluster() {
+  local child="$E2E_TMP/orchestrator-unknown"
+  mkdir -p "$child"
+  : > "$FAKE_CALLS"
+  if E2E_TMP=$child bash "$TEST_DIR/valkey-e2e.sh" --only missing > /dev/null 2>&1; then
+    bad "unknown scenario was accepted"
+  else
+    ok
+  fi
+  refute_called "kind create cluster"
+}
+
+test_install_scenario_wires_exact_steps() {
+  local script="$TEST_DIR/valkey-e2e.sh" needle
+  for needle in \
+    'build_and_load' \
+    'install_chart "$VALKEY_NAMESPACE" "$REPO_ROOT/_tests/values.yaml"' \
+    'wait_statefulset_ready "$VALKEY_NAMESPACE" 3' \
+    'ensure_client_pod "$VALKEY_NAMESPACE"' \
+    'valkey_credentials "$VALKEY_NAMESPACE"' \
+    'assert_proxy_ping' \
+    'wait_quorum' \
+    'wait_replication' \
+    'assert_proxy_routes_master' \
+    'port_forward_metrics' \
+    'assert_metrics_up'; do
+    if grep -Fq -- "$needle" "$script"; then
+      ok
+    else
+      bad "install scenario lacks: $needle"
+    fi
+  done
+}
+
+test_install_scenario_retries_transient_proxy_and_metrics() {
+  local script="$TEST_DIR/valkey-e2e.sh"
+  if grep -Eq 'wait_for [0-9]+ assert_proxy_ping' "$script"; then
+    ok
+  else
+    bad "install scenario does not bound-retry the proxy PING"
+  fi
+  if grep -Eq 'wait_for [0-9]+ assert_metrics_up' "$script"; then
+    ok
+  else
+    bad "install scenario does not bound-retry the metrics assertion"
   fi
 }
 
@@ -643,6 +724,7 @@ for test in \
   test_ensure_client_pod_applies_and_waits \
   test_client_valkey_cli_execs_in_client_pod \
   test_proxy_ping_accepts_pong_rejects_error \
+  test_proxy_set_get_uses_service_endpoint \
   test_master_pod_requires_exactly_one_master \
   test_sentinel_master_and_quorum_parsing \
   test_wait_replication_requires_link_up \
@@ -651,7 +733,11 @@ for test in \
   test_assert_proxy_routes_master \
   test_port_forward_metrics_records_and_cleanup_stops \
   test_assert_metrics_up \
-  test_helpers_never_print_password; do
+  test_helpers_never_print_password \
+  test_orchestrator_list_core_and_extended \
+  test_orchestrator_unknown_scenario_fails_without_cluster \
+  test_install_scenario_wires_exact_steps \
+  test_install_scenario_retries_transient_proxy_and_metrics; do
   "$test"
 done
 
