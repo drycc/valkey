@@ -188,12 +188,29 @@ function wait-for-quorum() {
 function wait-for-replication() {
     local source_container="$1"
     local master_info=()
+    local healthy replication
+    local index container
     for ((i = 1; i <= 60; i += 1)); do
+        master_info=()
         mapfile -t master_info < <(get-master-info "$source_container")
         if [[ "${#master_info[@]}" -eq 2 ]]; then
-            replica_count=$(podman exec "$source_container" init-stack valkey-cli \
-              -h "${master_info[0]}" -p "${master_info[1]}" info replication 2>/dev/null | grep -c 'state=online' || true)
-            if [[ "$replica_count" -eq 2 ]]; then
+            healthy=true
+            # Valkey permits chained replication. Check every node's role and
+            # link instead of requiring two direct children on the primary.
+            for index in "${!CONTAINER_NAMES[@]}"; do
+                container="${CONTAINER_NAMES[$index]}"
+                replication=$(podman exec "$container" init-stack valkey-cli \
+                  -p "${master_info[1]}" info replication 2>/dev/null | tr -d '\r' || true)
+                if [[ "${NODE_HOSTS[$index]}" == "${master_info[0]}" ]]; then
+                    if ! grep -q '^role:master' <<<"$replication"; then
+                        healthy=false
+                    fi
+                elif ! grep -q '^role:slave' <<<"$replication" ||
+                  ! grep -q '^master_link_status:up' <<<"$replication"; then
+                    healthy=false
+                fi
+            done
+            if [[ "$healthy" == true ]]; then
                 return 0
             fi
         fi
@@ -435,6 +452,12 @@ start-valkey-master
 wait-for-node-topology 0 "$failover_master" ||
   fail "config-less ordinal-zero replacement did not recover the failover topology"
 wait-for-quorum "$CONTAINER_MASTER_NAME" || fail "ordinal-zero Sentinel did not rejoin the existing quorum"
+# Reproduce the chained topology observed on the amd64 CI runner: the other
+# replica follows the replacement, which itself follows the promoted primary.
+# Replication health must not require every replica to be a direct child.
+other_replica_index=$((3 - failover_master_index))
+podman exec "${CONTAINER_NAMES[$other_replica_index]}" init-stack valkey-cli \
+  -p 6379 REPLICAOF "${NODE_HOSTS[0]}" 6379 | grep -q OK
 wait-for-replication "$CONTAINER_MASTER_NAME" || fail "replication did not recover after ordinal-zero replacement"
 assert-proxy-read-write after-ordinal-zero-replacement
 assert-proxy-routes-current-master
@@ -443,7 +466,6 @@ echo "Config-less ordinal-zero replacement recovered the promoted primary..."
 # Keep ordinal zero down and replace the other non-primary node. The remaining
 # primary's Sentinel is an established peer, so the replacement must not create
 # an independent self-monitor merely because ordinal zero is unavailable.
-other_replica_index=$((3 - failover_master_index))
 podman rm -f "$CONTAINER_MASTER_NAME" >/dev/null
 podman rm -f "${CONTAINER_NAMES[$other_replica_index]}" >/dev/null
 start-node-by-index "$other_replica_index"
