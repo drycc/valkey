@@ -8,7 +8,12 @@ holds the shared helpers (`log`, `warn`, `fail`, `require_cmd`, `wait_for`,
 `kind_load_image`, `build_and_load`, `ensure_image`, `install_chart`,
 `upgrade_chart`, `ensure_base_install`, `ensure_persistence_install`,
 `apply_persistence_fixtures`, `wait_statefulset_ready`, `ensure_client_pod`,
-`valkey_credentials`).
+`valkey_credentials`, `client_valkey_cli`, `pod_valkey_cli`, `sentinel_master`,
+`sentinel_quorum`, `server_role`, `server_run_id`, `proxy_run_id`,
+`master_pod`, `assert_proxy_ping`, `assert_proxy_set_get`, `assert_key_value`,
+`wait_quorum`, `wait_replication`, `assert_proxy_routes_master`,
+`wait_master_change`, `assert_aof_enabled`, `port_forward_metrics`,
+`assert_metrics_up`).
 It builds the current commit's image, loads it into a disposable kind cluster,
 installs the real Helm chart and asserts Kubernetes, Sentinel, HAProxy, PVC and
 authentication behavior.

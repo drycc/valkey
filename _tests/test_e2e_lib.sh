@@ -84,6 +84,10 @@ if [[ "$*" == *"get statefulset drycc-valkey"* && "$*" == *jsonpath* ]]; then
   printf '%s' "${FAKE_STATEFULSET_IMAGE:-registry.drycc.cc/drycc/valkey:e2e-live}"
   exit 0
 fi
+if [[ "$*" == *"get pods -l app=drycc-valkey"* && "$*" == *"metadata.name"* ]]; then
+  printf '%s' "${FAKE_POD_NAMES:-drycc-valkey-0 drycc-valkey-1 drycc-valkey-2}"
+  exit 0
+fi
 if [[ "$*" == *"get pods -l app=drycc-valkey"* && "$*" == *jsonpath* ]]; then
   i=0
   while [ "$i" -lt "${FAKE_READY_PODS:-0}" ]; do
@@ -91,6 +95,58 @@ if [[ "$*" == *"get pods -l app=drycc-valkey"* && "$*" == *jsonpath* ]]; then
     i=$((i + 1))
   done
   exit 0
+fi
+if [[ "$*" == *"init-stack valkey-cli"* ]]; then
+  ordinal=99
+  if [[ "$*" =~ pod/drycc-valkey-([0-9]+) ]]; then
+    ordinal=${BASH_REMATCH[1]}
+  fi
+  case "$*" in
+    *" sentinel get-master-addr-by-name"*)
+      printf '%s\n6379\n' "${FAKE_SENTINEL_MASTER:-drycc-valkey-0.drycc-valkey}"
+      exit 0
+      ;;
+    *" sentinel ckquorum"*)
+      printf 'OK 3 usable Sentinels. Quorum is 2.\n'
+      exit 0
+      ;;
+    *" info persistence"*)
+      printf 'aof_enabled:%s\naof_current_size:%s\n' \
+        "${FAKE_AOF_ENABLED:-1}" "${FAKE_AOF_SIZE:-4096}"
+      exit 0
+      ;;
+    *" info server"*)
+      run_id=${FAKE_RUN_ID:-abc}
+      if [[ "$*" == *"-h drycc-valkey -p 16379"* ]]; then
+        run_id=${FAKE_PROXY_RUN_ID:-$run_id}
+      fi
+      printf 'run_id:%s\n' "$run_id"
+      exit 0
+      ;;
+    *" info replication"*)
+      if [ "$ordinal" = "${FAKE_MASTER_ORDINAL:-0}" ] \
+        || { [ "${FAKE_EXTRA_MASTER:-0}" = 1 ] && [ "$ordinal" = 1 ]; }; then
+        printf 'role:master\n'
+      else
+        printf 'role:slave\nmaster_host:drycc-valkey-%s.drycc-valkey\nmaster_link_status:%s\n' \
+          "${FAKE_MASTER_ORDINAL:-0}" "${FAKE_LINK_STATUS:-up}"
+      fi
+      exit 0
+      ;;
+    *" role")
+      if [ "$ordinal" = "${FAKE_MASTER_ORDINAL:-0}" ] \
+        || { [ "${FAKE_EXTRA_MASTER:-0}" = 1 ] && [ "$ordinal" = 1 ]; }; then
+        printf 'master\n'
+      else
+        printf 'slave\n'
+      fi
+      exit 0
+      ;;
+    *" wait 1 5000"*) printf '1\n'; exit 0 ;;
+    *" ping") printf '%s\n' "${FAKE_PING:-PONG}"; exit 0 ;;
+    *" set "*) printf 'OK\n'; exit 0 ;;
+    *" get "*) printf '%s\n' "${FAKE_VALUE:-value}"; exit 0 ;;
+  esac
 fi
 if [[ "$*" == *"apply"* && "$*" == *"-f -"* ]]; then
   cat >> "$FAKE_CALLS.stdin"
@@ -140,12 +196,18 @@ EOF
 cat > "$E2E_TMP/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 printf 'curl %s\n' "$*" >> "$FAKE_CALLS"
+if [[ "$*" == *"/metrics"* ]]; then
+  printf 'redis_up %s\n' "${FAKE_METRICS_UP:-1}"
+fi
 exit 0
 EOF
 
 chmod +x "$E2E_TMP/bin/"*
 # shellcheck source=/dev/null
 source "$TEST_DIR/e2e_lib.sh"
+VALKEY_USERNAME=e2e-admin
+# shellcheck disable=SC2016  # the test password deliberately contains $
+VALKEY_PASSWORD='p&*$s'
 
 LAST_OUTPUT=
 
@@ -435,6 +497,134 @@ test_ensure_client_pod_applies_and_waits() {
   if [ -n "$saved_version" ]; then export VERSION=$saved_version; else unset VERSION; fi
 }
 
+test_client_valkey_cli_execs_in_client_pod() {
+  local out
+  : > "$FAKE_CALLS"
+  out=$(client_valkey_cli drycc-valkey ping)
+  if [ "$out" = "PONG" ]; then ok; else bad "client ping output was '$out'"; fi
+  assert_called "kubectl -n drycc-valkey exec drycc-valkey-e2e-client -- init-stack valkey-cli --user e2e-admin -a $VALKEY_PASSWORD --no-auth-warning ping"
+}
+
+test_proxy_ping_accepts_pong_rejects_error() {
+  export FAKE_PING=PONG
+  if assert_proxy_ping drycc-valkey; then ok; else bad "PONG was rejected"; fi
+  export FAKE_PING=WRONGPASS
+  if assert_proxy_ping drycc-valkey; then bad "WRONGPASS was accepted"; else ok; fi
+  unset FAKE_PING
+}
+
+test_master_pod_requires_exactly_one_master() {
+  export FAKE_MASTER_ORDINAL=0
+  if [ "$(master_pod drycc-valkey)" = "drycc-valkey-0" ]; then
+    ok
+  else
+    bad "master_pod did not return ordinal zero"
+  fi
+  export FAKE_MASTER_ORDINAL=99
+  if master_pod drycc-valkey > /dev/null 2>&1; then bad "master_pod accepted no master"; else ok; fi
+  export FAKE_MASTER_ORDINAL=0
+  export FAKE_EXTRA_MASTER=1
+  if master_pod drycc-valkey > /dev/null 2>&1; then bad "master_pod accepted two masters"; else ok; fi
+  unset FAKE_EXTRA_MASTER
+}
+
+test_sentinel_master_and_quorum_parsing() {
+  export FAKE_SENTINEL_MASTER=drycc-valkey-0.drycc-valkey
+  if [ "$(sentinel_master drycc-valkey drycc-valkey-1)" = "drycc-valkey-0.drycc-valkey" ]; then
+    ok
+  else
+    bad "sentinel_master did not return the announce hostname"
+  fi
+  if sentinel_quorum drycc-valkey drycc-valkey-1; then ok; else bad "OK quorum was rejected"; fi
+  export FAKE_SENTINEL_MASTER=not-a-valkey-host
+  if sentinel_master drycc-valkey drycc-valkey-1 > /dev/null 2>&1; then
+    bad "sentinel_master accepted an invalid hostname"
+  else
+    ok
+  fi
+  unset FAKE_SENTINEL_MASTER
+}
+
+test_wait_replication_requires_link_up() {
+  export FAKE_MASTER_ORDINAL=0
+  export FAKE_LINK_STATUS=up
+  if replication_ok drycc-valkey; then ok; else bad "healthy replication was rejected"; fi
+  export FAKE_LINK_STATUS=down
+  if replication_ok drycc-valkey; then bad "a down link was accepted"; else ok; fi
+  unset FAKE_LINK_STATUS
+}
+
+test_wait_master_change_bounded() {
+  export FAKE_MASTER_ORDINAL=1
+  if [ "$(wait_master_change drycc-valkey drycc-valkey-0 2)" = "drycc-valkey-1" ]; then
+    ok
+  else
+    bad "wait_master_change did not return the new master"
+  fi
+  export FAKE_MASTER_ORDINAL=0
+  if wait_master_change drycc-valkey drycc-valkey-0 2 > /dev/null 2>&1; then
+    bad "wait_master_change returned while the master was unchanged"
+  else
+    ok
+  fi
+}
+
+test_assert_aof_enabled() {
+  export FAKE_AOF_ENABLED=1
+  export FAKE_AOF_SIZE=4096
+  if assert_aof_enabled drycc-valkey drycc-valkey-0; then ok; else bad "enabled AOF was rejected"; fi
+  export FAKE_AOF_ENABLED=0
+  if assert_aof_enabled drycc-valkey drycc-valkey-0; then bad "disabled AOF was accepted"; else ok; fi
+  export FAKE_AOF_ENABLED=1
+  export FAKE_AOF_SIZE=0
+  if assert_aof_enabled drycc-valkey drycc-valkey-0; then bad "empty AOF was accepted"; else ok; fi
+  unset FAKE_AOF_ENABLED FAKE_AOF_SIZE
+}
+
+test_assert_proxy_routes_master() {
+  export FAKE_MASTER_ORDINAL=0
+  export FAKE_RUN_ID=abc
+  export FAKE_PROXY_RUN_ID=abc
+  if assert_proxy_routes_master drycc-valkey; then ok; else bad "matching run_ids were rejected"; fi
+  export FAKE_PROXY_RUN_ID=other
+  if assert_proxy_routes_master drycc-valkey; then bad "a mismatched proxy run_id was accepted"; else ok; fi
+  unset FAKE_RUN_ID FAKE_PROXY_RUN_ID
+}
+
+test_port_forward_metrics_records_and_cleanup_stops() {
+  : > "$FAKE_CALLS"
+  port_forward_metrics drycc-valkey
+  assert_called "kubectl -n drycc-valkey port-forward pod/drycc-valkey-0 19121:9121"
+  if [ -n "$METRICS_PORT_FORWARD_PID" ]; then ok; else bad "metrics port-forward PID was not recorded"; fi
+  stop_port_forward_metrics
+  if [ -z "$METRICS_PORT_FORWARD_PID" ]; then ok; else bad "metrics port-forward PID was not cleared"; fi
+}
+
+test_assert_metrics_up() {
+  export FAKE_METRICS_UP=1
+  if assert_metrics_up; then ok; else bad "redis_up 1 was rejected"; fi
+  export FAKE_METRICS_UP=0
+  if assert_metrics_up; then bad "redis_up 0 was accepted"; else ok; fi
+  unset FAKE_METRICS_UP
+}
+
+test_helpers_never_print_password() {
+  local output
+  export FAKE_MASTER_ORDINAL=0
+  output=$(
+    {
+      assert_proxy_ping drycc-valkey
+      master_pod drycc-valkey
+      wait_replication drycc-valkey 3
+    } 2>&1
+  ) || true
+  if [[ "$output" != *"$VALKEY_PASSWORD"* ]]; then
+    ok
+  else
+    bad "a helper printed the password"
+  fi
+}
+
 for test in \
   test_require_cmd_reports_missing \
   test_cluster_name_reuse_and_unique \
@@ -450,7 +640,18 @@ for test in \
   test_upgrade_chart_derives_tag_on_reuse \
   test_persistence_fixtures_render_image_and_reset_owned_resources \
   test_valkey_credentials_reads_secret_without_printing \
-  test_ensure_client_pod_applies_and_waits; do
+  test_ensure_client_pod_applies_and_waits \
+  test_client_valkey_cli_execs_in_client_pod \
+  test_proxy_ping_accepts_pong_rejects_error \
+  test_master_pod_requires_exactly_one_master \
+  test_sentinel_master_and_quorum_parsing \
+  test_wait_replication_requires_link_up \
+  test_wait_master_change_bounded \
+  test_assert_aof_enabled \
+  test_assert_proxy_routes_master \
+  test_port_forward_metrics_records_and_cleanup_stops \
+  test_assert_metrics_up \
+  test_helpers_never_print_password; do
   "$test"
 done
 

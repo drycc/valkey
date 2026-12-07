@@ -425,7 +425,215 @@ dump_diagnostics() {
   fi
 }
 
-# --------------------------------------------------------------- cleanup
+# ------------------------------------------------ topology / proxy helpers
+
+# pod_names <namespace>: the drycc-valkey pod names in ordinal order.
+pod_names() {
+  local ns=$1
+  kubectl -n "$ns" get pods -l app=drycc-valkey \
+    -o jsonpath='{.items[*].metadata.name}' 2> /dev/null
+}
+
+# client_valkey_cli <namespace> <valkey-cli args...>: run valkey-cli in the
+# in-cluster client pod with the chart credentials (never printed).
+client_valkey_cli() {
+  local ns=$1
+  shift
+  kubectl -n "$ns" exec "$VALKEY_CLIENT_POD" -- init-stack valkey-cli \
+    --user "$VALKEY_USERNAME" -a "$VALKEY_PASSWORD" --no-auth-warning "$@"
+}
+
+# pod_valkey_cli <namespace> <pod> <container> <valkey-cli args...>: run
+# valkey-cli inside a specific pod/container with the chart credentials.
+pod_valkey_cli() {
+  local ns=$1 pod=$2 container=$3
+  shift 3
+  kubectl -n "$ns" exec "pod/$pod" -c "$container" -- init-stack valkey-cli \
+    --user "$VALKEY_USERNAME" -a "$VALKEY_PASSWORD" --no-auth-warning "$@"
+}
+
+# sentinel_master <namespace> <pod>: the announce hostname Sentinel reports.
+sentinel_master() {
+  local ns=$1 pod=$2 host
+  host=$(pod_valkey_cli "$ns" "$pod" drycc-valkey-sentinel \
+    -p 26379 sentinel get-master-addr-by-name drycc 2> /dev/null \
+    | sed -n '1p' | tr -d '\r') || return 1
+  case "$host" in
+    drycc-valkey-*.drycc-valkey) printf '%s' "$host" ;;
+    *) return 1 ;;
+  esac
+}
+
+# sentinel_quorum <namespace> <pod>: Sentinel ckquorum must answer OK.
+sentinel_quorum() {
+  local ns=$1 pod=$2
+  pod_valkey_cli "$ns" "$pod" drycc-valkey-sentinel \
+    -p 26379 sentinel ckquorum drycc 2> /dev/null | grep -q '^OK'
+}
+
+# server_role <namespace> <pod>: master or slave, from the local server.
+server_role() {
+  local ns=$1 pod=$2 role
+  role=$(pod_valkey_cli "$ns" "$pod" drycc-valkey-server role 2> /dev/null \
+    | sed -n '1p' | tr -d '\r') || return 1
+  case "$role" in
+    master | slave) printf '%s' "$role" ;;
+    *) return 1 ;;
+  esac
+}
+
+# server_run_id <namespace> <pod>: the server's run_id.
+server_run_id() {
+  local ns=$1 pod=$2
+  pod_valkey_cli "$ns" "$pod" drycc-valkey-server info server 2> /dev/null \
+    | sed -n 's/^run_id:\([0-9a-f]*\).*/\1/p' | tr -d '\r'
+}
+
+# proxy_run_id <namespace>: the run_id reached through drycc-valkey:16379.
+proxy_run_id() {
+  local ns=$1
+  client_valkey_cli "$ns" -h drycc-valkey -p 16379 info server 2> /dev/null \
+    | sed -n 's/^run_id:\([0-9a-f]*\).*/\1/p' | tr -d '\r'
+}
+
+# master_pod <namespace>: the single pod whose local server reports master.
+master_pod() {
+  local ns=$1 pod
+  local -a masters=()
+  for pod in $(pod_names "$ns"); do
+    if [ "$(server_role "$ns" "$pod")" = "master" ]; then
+      masters+=("$pod")
+    fi
+  done
+  if [ "${#masters[@]}" -ne 1 ]; then
+    printf 'expected exactly one master in %s, found %d\n' \
+      "$ns" "${#masters[@]}" >&2
+    return 1
+  fi
+  printf '%s' "${masters[0]}"
+}
+
+# assert_proxy_ping <namespace>: PING through the headless Service proxy.
+assert_proxy_ping() {
+  local ns=$1 out
+  out=$(client_valkey_cli "$ns" ping 2> /dev/null | tr -d '\r\n') || return 1
+  [ "$out" = "PONG" ]
+}
+
+# assert_key_value <namespace> <key> <value>: read through the proxy.
+assert_key_value() {
+  local ns=$1 key=$2 value=$3 out
+  out=$(client_valkey_cli "$ns" get "$key" 2> /dev/null | tr -d '\r\n') || return 1
+  [ "$out" = "$value" ]
+}
+
+# assert_proxy_set_get <namespace> <key> <value>: write then read back.
+assert_proxy_set_get() {
+  local ns=$1 key=$2 value=$3 out
+  out=$(client_valkey_cli "$ns" set "$key" "$value" 2> /dev/null \
+    | tr -d '\r\n') || return 1
+  [ "$out" = "OK" ] || return 1
+  assert_key_value "$ns" "$key" "$value"
+}
+
+# quorum_ok <namespace>: every Sentinel reports an OK quorum.
+quorum_ok() {
+  local ns=$1 pod
+  for pod in $(pod_names "$ns"); do
+    sentinel_quorum "$ns" "$pod" || return 1
+  done
+}
+
+# wait_quorum <namespace> <replicas>: bounded wait for the expected pod count
+# and an OK quorum on every Sentinel.
+wait_quorum() {
+  local ns=$1 replicas=$2 count
+  count=$(pod_names "$ns" | wc -w | tr -d ' ')
+  [ "$count" -eq "$replicas" ] || return 1
+  wait_for 180 quorum_ok "$ns"
+}
+
+# replication_ok <namespace>: exactly one master; every Sentinel agrees; every
+# replica reports role:slave, an up link and the expected master_host.
+replication_ok() {
+  local ns=$1 master pod host replication
+  master=$(master_pod "$ns") || return 1
+  for pod in $(pod_names "$ns"); do
+    host=$(sentinel_master "$ns" "$pod") || return 1
+    [ "$host" = "$master.drycc-valkey" ] || return 1
+    [ "$pod" = "$master" ] && continue
+    replication=$(pod_valkey_cli "$ns" "$pod" drycc-valkey-server \
+      info replication 2> /dev/null) || return 1
+    printf '%s\n' "$replication" | grep -q '^role:slave' || return 1
+    printf '%s\n' "$replication" | grep -q '^master_link_status:up' || return 1
+    printf '%s\n' "$replication" \
+      | grep -q "^master_host:${master}\.drycc-valkey" || return 1
+  done
+}
+
+# wait_replication <namespace> <replicas>: bounded replication/topology wait.
+wait_replication() {
+  local ns=$1 replicas=$2 count
+  count=$(pod_names "$ns" | wc -w | tr -d ' ')
+  [ "$count" -eq "$replicas" ] || return 1
+  wait_for 300 replication_ok "$ns"
+}
+
+# assert_proxy_routes_master <namespace>: the proxy run_id equals the master's.
+assert_proxy_routes_master() {
+  local ns=$1 master proxy server
+  master=$(master_pod "$ns") || return 1
+  proxy=$(proxy_run_id "$ns") || return 1
+  server=$(server_run_id "$ns" "$master") || return 1
+  [ -n "$proxy" ] && [ "$proxy" = "$server" ]
+}
+
+# wait_master_change <namespace> <old-pod> <timeout-seconds>: print the new
+# master once it differs from <old-pod>, or fail after the bound.
+wait_master_change() {
+  local ns=$1 old=$2 deadline=$((SECONDS + $3)) new
+  while :; do
+    new=$(master_pod "$ns" 2> /dev/null) || new=
+    if [ -n "$new" ] && [ "$new" != "$old" ]; then
+      printf '%s' "$new"
+      return 0
+    fi
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep 2
+  done
+}
+
+# assert_aof_enabled <namespace> <pod>: AOF is enabled and has non-zero size.
+assert_aof_enabled() {
+  local ns=$1 pod=$2 info enabled size
+  info=$(pod_valkey_cli "$ns" "$pod" drycc-valkey-server \
+    info persistence 2> /dev/null) || return 1
+  enabled=$(printf '%s\n' "$info" | sed -n 's/^aof_enabled://p' | tr -d '\r')
+  size=$(printf '%s\n' "$info" | sed -n 's/^aof_current_size://p' | tr -d '\r')
+  [ "$enabled" = "1" ] || return 1
+  case "$size" in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  [ "$size" -gt 0 ]
+}
+
+# port_forward_metrics <namespace>: forward pod 0's redis_exporter to the host.
+port_forward_metrics() {
+  local ns=$1
+  log "port-forward metrics 127.0.0.1:$METRICS_LOCAL_PORT -> pod 0:9121"
+  kubectl -n "$ns" port-forward pod/drycc-valkey-0 "$METRICS_LOCAL_PORT:9121" \
+    > "$E2E_TMP/port-forward-metrics.log" 2>&1 &
+  METRICS_PORT_FORWARD_PID=$!
+  wait_for 60 curl -s -o /dev/null --max-time 5 \
+    "http://127.0.0.1:$METRICS_LOCAL_PORT/metrics" > /dev/null \
+    || fail "metrics port-forward did not become reachable (log: $E2E_TMP/port-forward-metrics.log)"
+}
+
+# assert_metrics_up: redis_exporter reports redis_up 1.
+assert_metrics_up() {
+  curl -sS --max-time 10 "http://127.0.0.1:$METRICS_LOCAL_PORT/metrics" \
+    | grep -qx 'redis_up 1'
+}
 
 stop_port_forward_metrics() {
   if [ -n "${METRICS_PORT_FORWARD_PID:-}" ]; then
