@@ -68,6 +68,9 @@ EOF
 
 cat > "$E2E_TMP/bin/kubectl" <<'EOF'
 #!/usr/bin/env bash
+if [ "${FAKE_KUBECTL_HANG:-0}" = "1" ]; then
+  sleep 8
+fi
 printf 'kubectl %s\n' "$*" >> "$FAKE_CALLS"
 if [ "${1:-}" = version ]; then
   printf 'Client Version: v1.36.1\n'
@@ -238,6 +241,83 @@ test_require_cmd_reports_missing() {
   fi
 }
 
+test_cleanup_refuses_unowned_cluster() {
+  local tmpdir="$E2E_TMP/cleanup-unowned"
+  mkdir -p "$tmpdir"
+  : > "$FAKE_CALLS"
+  (
+    E2E_TMP=$tmpdir
+    CLUSTER="existing-cluster"
+    CLUSTER_OWNED=0
+    KUBECONFIG=/dev/null
+    E2E_KEEP=0
+    E2E_REUSE=0
+    cleanup
+  )
+  refute_called "kind delete cluster --name existing-cluster"
+}
+
+test_setup_kind_refuses_preexisting_cluster() {
+  : > "$FAKE_CALLS"
+  if FAKE_KIND_HAS_CLUSTER=1 E2E_REUSE=0 bash -c '
+    source "$1"
+    CLUSTER="existing-cluster"
+    export CLUSTER
+    KUBECONFIG=/dev/null
+    setup_kind
+  ' _ "$TEST_DIR/e2e_lib.sh" > /dev/null 2>&1; then
+    bad "setup_kind accepted a pre-existing cluster name"
+  else
+    ok
+  fi
+  refute_called "kind create cluster"
+  refute_called "kind delete cluster"
+}
+
+test_setup_kind_marks_owned_cluster() {
+  local owned
+  owned=$(bash -c '
+    source "$1"
+    CLUSTER="drycc-valkey-e2e-new"
+    KUBECONFIG=/dev/null
+    setup_kind > /dev/null 2>&1
+    printf "%s" "$CLUSTER_OWNED"
+  ' _ "$TEST_DIR/e2e_lib.sh")
+  if [ "$owned" = "1" ]; then ok; else bad "a newly created cluster was not marked owned"; fi
+}
+
+hang_forever() {
+  sleep 8
+  return 1
+}
+
+test_wait_for_bounds_hung_command() {
+  local started=$SECONDS elapsed
+  if wait_for 2 hang_forever; then
+    bad "wait_for accepted a command that never succeeded"
+  fi
+  elapsed=$((SECONDS - started))
+  if [ "$elapsed" -le 5 ]; then
+    ok
+  else
+    bad "wait_for did not bound a hung command (elapsed ${elapsed}s)"
+  fi
+}
+
+test_pod_names_bounds_hung_kubectl() {
+  local started=$SECONDS elapsed
+  export FAKE_KUBECTL_HANG=1
+  export KUBECTL_TIMEOUT=2
+  pod_names drycc-valkey > /dev/null 2>&1 || true
+  elapsed=$((SECONDS - started))
+  unset FAKE_KUBECTL_HANG KUBECTL_TIMEOUT
+  if [ "$elapsed" -le 5 ]; then
+    ok
+  else
+    bad "pod_names did not bound a hung kubectl (elapsed ${elapsed}s)"
+  fi
+}
+
 test_cluster_name_reuse_and_unique() {
   local reuse first second pattern
   reuse=$(E2E_REUSE=1 bash -c 'source "$1"; e2e_cluster_name' _ "$TEST_DIR/e2e_lib.sh")
@@ -263,6 +343,7 @@ test_cleanup_deletes_only_owned_cluster() {
   (
     E2E_TMP=$tmpdir
     CLUSTER="e2e-test-cluster"
+    CLUSTER_OWNED=1
     KUBECONFIG=$tmpdir/kubeconfig
     E2E_KEEP=0
     E2E_REUSE=0
@@ -281,6 +362,7 @@ test_cleanup_preserves_inherited_kubeconfig() {
   (
     E2E_TMP=$tmpdir
     CLUSTER="e2e-test-cluster"
+    CLUSTER_OWNED=1
     KUBECONFIG=$inherited
     E2E_KEEP=0
     E2E_REUSE=0
@@ -489,8 +571,8 @@ test_ensure_client_pod_applies_and_waits() {
   if ! ensure_client_pod drycc-valkey > /dev/null 2>&1; then
     bad "ensure_client_pod failed"
   else
-    assert_called "kubectl -n drycc-valkey delete pod drycc-valkey-e2e-client --ignore-not-found --wait=true"
-    assert_order "kubectl -n drycc-valkey delete pod drycc-valkey-e2e-client --ignore-not-found --wait=true" \
+    assert_called "kubectl -n drycc-valkey delete pod drycc-valkey-e2e-client --ignore-not-found --grace-period=0 --force"
+    assert_order "kubectl -n drycc-valkey delete pod drycc-valkey-e2e-client --ignore-not-found --grace-period=0 --force" \
       "kubectl apply -n drycc-valkey -f -"
     assert_called "kubectl -n drycc-valkey wait --for=condition=Ready pod/drycc-valkey-e2e-client --timeout=10s"
     if grep -Fq "image: registry.drycc.cc/drycc/valkey:e2e-x" "$FAKE_CALLS.stdin" \
@@ -672,6 +754,7 @@ test_orchestrator_unknown_scenario_fails_without_cluster() {
     ok
   fi
   refute_called "kind create cluster"
+  refute_called "kind delete cluster"
 }
 
 test_install_scenario_wires_exact_steps() {
@@ -750,7 +833,8 @@ test_failover_scenario_wires_master_change_and_run_id() {
     'wait_statefulset_ready' \
     'wait_replication' \
     'assert_proxy_routes_master' \
-    'server_is_replica'; do
+    'server_is_replica' \
+    'assert_proxy_set_get_acked "$VALKEY_NAMESPACE" "$key" "$value" 2'; do
     if grep -Fq -- "$needle" "$script"; then
       ok
     else
@@ -1094,6 +1178,11 @@ for test in \
   test_proxy_acked_requires_configured_count \
   test_upgrade_scenario_captures_helm_status_before_grep \
   test_wait_master_run_id_change \
+  test_cleanup_refuses_unowned_cluster \
+  test_setup_kind_refuses_preexisting_cluster \
+  test_setup_kind_marks_owned_cluster \
+  test_wait_for_bounds_hung_command \
+  test_pod_names_bounds_hung_kubectl \
   test_ci_and_make_contract; do
   "$test"
 done

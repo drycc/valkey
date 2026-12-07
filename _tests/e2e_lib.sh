@@ -30,16 +30,51 @@ require_cmd() {
 }
 
 # wait_for <timeout-seconds> <command...>
+#
+# Each attempt is bounded so a hung kubectl/exec stream cannot outlive the
+# advertised deadline.
+run_bounded() {
+  local limit=$1
+  shift
+  local pid deadline
+  "$@" > /dev/null 2>&1 &
+  pid=$!
+  deadline=$((SECONDS + limit))
+  while kill -0 "$pid" 2> /dev/null; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      kill -TERM "$pid" 2> /dev/null || true
+      sleep 1
+      kill -KILL "$pid" 2> /dev/null || true
+      wait "$pid" 2> /dev/null || true
+      return 124
+    fi
+    sleep 1
+  done
+  wait "$pid"
+}
+
 wait_for() {
   local timeout=$1
   shift
-  local deadline=$((SECONDS + timeout))
-  until "$@"; do
-    if [ "$SECONDS" -ge "$deadline" ]; then
-      return 1
+  local deadline=$((SECONDS + timeout)) remaining attempt
+  while :; do
+    remaining=$((deadline - SECONDS))
+    [ "$remaining" -ge 1 ] || return 1
+    attempt=$remaining
+    [ "$attempt" -gt 30 ] && attempt=30
+    if run_bounded "$attempt" "$@"; then
+      return 0
     fi
+    [ "$SECONDS" -lt "$deadline" ] || return 1
     sleep 2
   done
+}
+
+# kube: bound short-lived kubectl calls so a stuck API/exec stream fails
+# instead of hanging the run. Long-running commands (port-forward, rollout
+# status with its own --timeout) call kubectl directly.
+kube() {
+  timeout --foreground "${KUBECTL_TIMEOUT:-30}" kubectl "$@"
 }
 
 # redact: replace every literal VALKEY_PASSWORD occurrence on stdin. Using awk
@@ -67,6 +102,9 @@ METRICS_LOCAL_PORT=19121
 METRICS_PORT_FORWARD_PID=
 VALKEY_USERNAME=${VALKEY_USERNAME:-}
 VALKEY_PASSWORD=${VALKEY_PASSWORD:-}
+# Set to 1 only when this invocation created the cluster, so cleanup never
+# deletes a pre-existing cluster supplied through CLUSTER=.
+CLUSTER_OWNED=${CLUSTER_OWNED:-0}
 
 # e2e_cluster_name: fixed name for reuse runs, unique per-invocation otherwise.
 e2e_cluster_name() {
@@ -118,9 +156,16 @@ setup_kind() {
   check_podman_prerequisites
   if [ "${E2E_REUSE:-0}" = "1" ] && kind get clusters 2> /dev/null | grep -qx "$CLUSTER"; then
     log "reuse kind cluster $CLUSTER"
+    CLUSTER_OWNED=0
     kubectl wait --for=condition=Ready nodes --all --timeout=180s
     return
   fi
+  if kind get clusters 2> /dev/null | grep -qx "$CLUSTER"; then
+    fail "kind cluster $CLUSTER already exists; use E2E_REUSE=1 to reuse it or choose another name"
+  fi
+  # Mark ownership before creation so a partially created cluster is removed,
+  # while a pre-existing name is never touched.
+  CLUSTER_OWNED=1
   log "create kind cluster $CLUSTER"
   log "runner: cpus=$(nproc 2> /dev/null || echo unknown) mem_kb=$(awk '/MemTotal/ {print $2}' /proc/meminfo 2> /dev/null || echo unknown)"
   kind create cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" \
@@ -230,7 +275,7 @@ ensure_image() {
     return 0
   fi
   if [ -z "${VERSION:-}" ]; then
-    image=$(kubectl -n "$VALKEY_NAMESPACE" get statefulset drycc-valkey \
+    image=$(kube -n "$VALKEY_NAMESPACE" get statefulset drycc-valkey \
       -o jsonpath='{.spec.template.spec.containers[0].image}' 2> /dev/null) || image=
     if [ -n "$image" ]; then
       VERSION=${image##*:}
@@ -268,7 +313,7 @@ upgrade_chart() {
   shift 2
   local tag=${VERSION:-} image
   if [ -z "$tag" ]; then
-    image=$(kubectl -n "$ns" get statefulset drycc-valkey \
+    image=$(kube -n "$ns" get statefulset drycc-valkey \
       -o jsonpath='{.spec.template.spec.containers[0].image}') \
       || fail "could not read the installed valkey image to derive imageTag"
     tag=${image##*:}
@@ -305,7 +350,7 @@ apply_persistence_fixtures() {
   local tag=${VERSION:?VERSION is not set; ensure_image must run first}
   sed "s|__VALKEY_IMAGE__|$VALKEY_IMAGE_REPO:$tag|g" \
     "$REPO_ROOT/_tests/persistent-volumes.yaml" > "$rendered"
-  kubectl apply -n "$VALKEY_PERSISTENCE_NAMESPACE" -f "$rendered"
+  kube apply -n "$VALKEY_PERSISTENCE_NAMESPACE" -f "$rendered"
   kubectl -n "$VALKEY_PERSISTENCE_NAMESPACE" wait \
     --for=condition=complete job/valkey-e2e-prepare-data --timeout=300s
 }
@@ -318,12 +363,12 @@ ensure_persistence_install() {
   # The persistence namespace is owned by this scenario. Deleting it removes
   # the release, pods and PVCs atomically, so a previous broken run cannot
   # leave a PVC stuck behind a finalizer.
-  kubectl delete namespace "$VALKEY_PERSISTENCE_NAMESPACE" \
+  kube delete namespace "$VALKEY_PERSISTENCE_NAMESPACE" \
     --ignore-not-found --wait=true --timeout=180s || true
-  kubectl create namespace "$VALKEY_PERSISTENCE_NAMESPACE" --dry-run=client -o yaml \
-    | kubectl apply -f -
+  kube create namespace "$VALKEY_PERSISTENCE_NAMESPACE" --dry-run=client -o yaml \
+    | kube apply -f -
   for index in 0 1 2; do
-    kubectl delete pv "valkey-e2e-data-$index" --ignore-not-found --wait=false
+    kube delete pv "valkey-e2e-data-$index" --ignore-not-found --wait=false
   done
   wait_for 120 pv_absent \
     || fail "previous valkey-e2e-data PVs did not disappear"
@@ -337,7 +382,7 @@ ensure_persistence_install() {
 pv_absent() {
   local index
   for index in 0 1 2; do
-    if [ -n "$(kubectl get pv "valkey-e2e-data-$index" --ignore-not-found \
+    if [ -n "$(kube get pv "valkey-e2e-data-$index" --ignore-not-found \
       -o name 2> /dev/null)" ]; then
       return 1
     fi
@@ -354,8 +399,8 @@ reset_persisted_config() {
   local ns=$1
   local job=valkey-e2e-reset-config
   local tag=${VERSION:?VERSION is not set; ensure_image must run first}
-  kubectl -n "$ns" delete job "$job" --ignore-not-found --wait=true
-  kubectl -n "$ns" apply -f - << EOF
+  kube -n "$ns" delete job "$job" --ignore-not-found --wait=true
+  kube -n "$ns" apply -f - << EOF
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -392,13 +437,13 @@ spec:
           claimName: valkey-data-drycc-valkey-2
 EOF
   kubectl -n "$ns" wait --for=condition=complete "job/$job" --timeout=180s
-  kubectl -n "$ns" delete job "$job" --ignore-not-found --wait=true
+  kube -n "$ns" delete job "$job" --ignore-not-found --wait=true
 }
 
 # wait_pvc_bound <namespace> <count>: every expected PVC is Bound.
 wait_pvc_bound() {
   local ns=$1 want=$2 phases total bound
-  phases=$(kubectl -n "$ns" get pvc \
+  phases=$(kube -n "$ns" get pvc \
     -o jsonpath='{range .items[*]}{.status.phase}{"\n"}{end}' 2> /dev/null) || return 1
   total=$(printf '%s\n' "$phases" | grep -c . || true)
   bound=$(printf '%s\n' "$phases" | grep -cx 'Bound' || true)
@@ -414,7 +459,7 @@ no_statefulset_pods() {
 # ready_pod_count <namespace> <expected>: count Ready drycc-valkey pods.
 ready_pod_count() {
   local ns=$1 want=$2 count
-  count=$(kubectl -n "$ns" get pods -l app=drycc-valkey \
+  count=$(kube -n "$ns" get pods -l app=drycc-valkey \
     -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' \
     2> /dev/null | grep -c '^True$' || true)
   [ "$count" -eq "$want" ]
@@ -435,7 +480,7 @@ wait_statefulset_ready() {
 ensure_version_from_statefulset() {
   local ns=$1 image
   [ -n "${VERSION:-}" ] && return 0
-  image=$(kubectl -n "$ns" get statefulset drycc-valkey \
+  image=$(kube -n "$ns" get statefulset drycc-valkey \
     -o jsonpath='{.spec.template.spec.containers[0].image}' 2> /dev/null) || image=
   [ -n "$image" ] || fail "could not derive the installed valkey image tag in $ns"
   VERSION=${image##*:}
@@ -448,10 +493,11 @@ ensure_client_pod() {
   local ns=$1
   ensure_version_from_statefulset "$ns"
   # A Pod's image is immutable; an apply alone restarts the container in place
-  # while the old Ready condition can still satisfy `kubectl wait`. Delete the
-  # owned client pod first so the wait covers the replacement container.
-  kubectl -n "$ns" delete pod "$VALKEY_CLIENT_POD" --ignore-not-found --wait=true
-  kubectl apply -n "$ns" -f - << EOF
+  # while the old Ready condition can still satisfy `kubectl wait`. Force-delete
+  # the disposable client pod first so the wait covers the replacement.
+  kube -n "$ns" delete pod "$VALKEY_CLIENT_POD" --ignore-not-found \
+    --grace-period=0 --force
+  kube apply -n "$ns" -f - << EOF
 apiVersion: v1
 kind: Pod
 metadata:
@@ -464,7 +510,7 @@ spec:
     imagePullPolicy: IfNotPresent
     command: ["sleep", "infinity"]
 EOF
-  wait_for 120 kubectl -n "$ns" wait --for=condition=Ready \
+  wait_for 120 kube -n "$ns" wait --for=condition=Ready \
     "pod/$VALKEY_CLIENT_POD" --timeout=10s \
     || fail "client pod $VALKEY_CLIENT_POD did not become Ready in $ns"
 }
@@ -473,12 +519,12 @@ EOF
 # VALKEY_USERNAME/VALKEY_PASSWORD. Values are never printed.
 valkey_credentials() {
   local ns=$1 raw
-  raw=$(kubectl -n "$ns" get secret valkey-creds \
+  raw=$(kube -n "$ns" get secret valkey-creds \
     -o jsonpath='{.data.username}') \
     || fail "could not read username from valkey-creds in $ns"
   VALKEY_USERNAME=$(printf '%s' "$raw" | base64 -d) \
     || fail "could not decode username from valkey-creds in $ns"
-  raw=$(kubectl -n "$ns" get secret valkey-creds \
+  raw=$(kube -n "$ns" get secret valkey-creds \
     -o jsonpath='{.data.password}') \
     || fail "could not read password from valkey-creds in $ns"
   VALKEY_PASSWORD=$(printf '%s' "$raw" | base64 -d) \
@@ -501,18 +547,18 @@ dump_diagnostics() {
   mkdir -p "$dir"
   printf '\n===== diagnostics (%s) =====\n' "$dir" >&2
   if command -v kubectl > /dev/null 2>&1 && [ -f "${KUBECONFIG:-}" ]; then
-    kubectl get nodes -o wide 2>&1 | redact > "$dir/nodes.txt"
-    kubectl get events -A --sort-by=.lastTimestamp 2>&1 | redact > "$dir/events.txt"
+    kube get nodes -o wide 2>&1 | redact > "$dir/nodes.txt"
+    kube get events -A --sort-by=.lastTimestamp 2>&1 | redact > "$dir/events.txt"
     local ns pod container
     for ns in "$VALKEY_NAMESPACE" "$VALKEY_PERSISTENCE_NAMESPACE"; do
-      kubectl -n "$ns" get pods,statefulsets,svc,endpoints,pvc -o wide 2>&1 \
+      kube -n "$ns" get pods,statefulsets,svc,endpoints,pvc -o wide 2>&1 \
         | redact > "$dir/$ns-resources.txt"
-      for pod in $(kubectl -n "$ns" get pods -l app=drycc-valkey \
+      for pod in $(kube -n "$ns" get pods -l app=drycc-valkey \
         -o jsonpath='{.items[*].metadata.name}' 2> /dev/null); do
         for container in drycc-valkey-proxy drycc-valkey-server \
           drycc-valkey-sentinel drycc-valkey-metrics; do
           printf '\n===== %s %s =====\n' "$pod" "$container"
-          kubectl -n "$ns" logs "pod/$pod" -c "$container" --tail=80 2>&1
+          kube -n "$ns" logs "pod/$pod" -c "$container" --tail=80 2>&1
         done | redact > "$dir/$ns-$pod.log"
       done
     done
@@ -526,7 +572,7 @@ dump_diagnostics() {
 # pod_names <namespace>: the drycc-valkey pod names in ordinal order.
 pod_names() {
   local ns=$1
-  kubectl -n "$ns" get pods -l app=drycc-valkey \
+  kube -n "$ns" get pods -l app=drycc-valkey \
     -o jsonpath='{.items[*].metadata.name}' 2> /dev/null
 }
 
@@ -535,7 +581,7 @@ pod_names() {
 client_valkey_cli_raw() {
   local ns=$1
   shift
-  kubectl -n "$ns" exec "$VALKEY_CLIENT_POD" -- init-stack valkey-cli "$@"
+  kube -n "$ns" exec "$VALKEY_CLIENT_POD" -- init-stack valkey-cli "$@"
 }
 
 # client_valkey_cli <namespace> <valkey-cli args...>: run valkey-cli in the
@@ -552,7 +598,7 @@ client_valkey_cli() {
 pod_valkey_cli() {
   local ns=$1 pod=$2 container=$3
   shift 3
-  kubectl -n "$ns" exec "pod/$pod" -c "$container" -- init-stack valkey-cli \
+  kube -n "$ns" exec "pod/$pod" -c "$container" -- init-stack valkey-cli \
     --user "$VALKEY_USERNAME" -a "$VALKEY_PASSWORD" --no-auth-warning "$@"
 }
 
@@ -819,7 +865,7 @@ cleanup() {
   set +e
   stop_port_forward_metrics
   if [ "${E2E_KEEP:-0}" != "1" ] && [ "${E2E_REUSE:-0}" != "1" ] \
-    && [ -n "${CLUSTER:-}" ]; then
+    && [ "${CLUSTER_OWNED:-0}" = "1" ] && [ -n "${CLUSTER:-}" ]; then
     # Delete only the cluster this run created; never `kind delete clusters`.
     kind delete cluster --name "$CLUSTER" --kubeconfig "${KUBECONFIG:-}" 2> /dev/null
     # Remove only a kubeconfig this harness created under $E2E_TMP; an

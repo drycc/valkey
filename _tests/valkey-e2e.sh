@@ -118,8 +118,8 @@ scenario_failover() {
   key="failover:$(date +%s)"
   value="before-failover"
   log "write $key through the proxy before deleting master $old_master"
-  assert_proxy_set_get "$VALKEY_NAMESPACE" "$key" "$value" \
-    || fail "could not write before failover"
+  assert_proxy_set_get_acked "$VALKEY_NAMESPACE" "$key" "$value" 2 \
+    || fail "could not durably write before failover"
 
   log "delete master pod $old_master (graceful preStop failover)"
   kubectl -n "$VALKEY_NAMESPACE" delete pod "$old_master" --timeout=120s \

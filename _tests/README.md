@@ -154,6 +154,10 @@ Extended scenarios (each starts with the base install):
 - `make test-e2e-extended` on a fresh disposable cluster: 7/7 scenarios
   `PASS` (`install`, `auth`, `failover`, `persistence`, `scale`, `upgrade`,
   `force-failover`). Each run deleted only the cluster it created.
+- Post-review fixes (cluster ownership, replication-confirmed graceful
+  failover, bounded polling): `bash _tests/test_e2e_lib.sh` 151 passed,
+  `make test-e2e` 4/4 on a fresh cluster, and `scale`, `upgrade`,
+  `force-failover` each `PASS` on the reused dev cluster.
 
 ### Harness unit tests
 
