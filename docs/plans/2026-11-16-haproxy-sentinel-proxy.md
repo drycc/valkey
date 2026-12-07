@@ -8,7 +8,7 @@
 
 **Tech Stack:** Bash、HAProxy 3.4.0、Valkey 9.1.3 Sentinel、Docker/Podman、Helm/Kubernetes、ShellCheck。
 
-**Spec:** `docs/superpowers/specs/2026-11-16-haproxy-sentinel-proxy-design.md`
+**Spec:** `docs/specs/2026-11-16-haproxy-sentinel-proxy-design.md`
 
 ## Global Constraints
 
