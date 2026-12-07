@@ -49,6 +49,26 @@ controlled failover), wait for Sentinel to promote a different pod, then assert
 StatefulSet readiness, quorum, replication, proxy `run_id` routing, the key
 still reads, new writes succeed and the old master rejoins as a replica.
 
+`persistence`: owns `drycc-valkey-persistence`. It recreates the namespace,
+applies three static hostPath PVs and a prepare Job, installs the chart with
+PVCs, writes a key with `WAIT` acknowledgement, asserts `aof_enabled:1` and a
+non-zero `aof_current_size`, scales to `replicas=0`, asserts the PVCs stay
+`Bound`, resets only the generated `server/valkey.conf` and
+`sentinel/valkey-sentinel.conf` on the PVCs, scales back to 3, and asserts the
+key is recovered through the proxy and on pod 0's AOF.
+
+## Product findings
+
+- **Persisted Sentinel peer list deadlocks a full restart.** With
+  `persistence.enabled=true`, each Sentinel rewrites its config with the peer
+  DNS names. After scaling to zero and back, ordered StatefulSet startup has
+  pod 0's Sentinel resolving absent `drycc-valkey-N.drycc-valkey` peers; the
+  synchronous DNS waits block its probe handling (`ping_sentinel.sh` times out)
+  and the StatefulSet never reaches 3/3. The E2E resets the generated config
+  files before scaling back so it can still prove AOF/PVC durability. This is
+  a product-side startup limitation, not a test artifact; it is not fixed in
+  this delivery.
+
 ### Verification evidence
 
 - 2026-12-07, kind v0.32.0, helm v4.2.0, podman 5.8.1, kubectl v1.36.1,
@@ -58,6 +78,9 @@ still reads, new writes succeed and the old master rejoins as a replica.
 - `E2E_ONLY=auth`: `PASS auth`.
 - `E2E_ONLY=failover`: `PASS failover`; Sentinel promoted
   `drycc-valkey-1` after deleting `drycc-valkey-2`.
+- `E2E_ONLY=persistence`: `PASS persistence`; AOF size non-zero after the
+  write, PVCs stay Bound at `replicas=0`, and the key is recovered after the
+  config reset and scale-up.
 
 ### Harness unit tests
 

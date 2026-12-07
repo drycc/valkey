@@ -145,6 +145,61 @@ scenario_failover() {
     || fail "old master $old_master did not rejoin as a replica"
 }
 
+scenario_persistence() {
+  local ns=$VALKEY_PERSISTENCE_NAMESPACE
+  local key value acked
+  ensure_image
+  ensure_persistence_install
+  wait_statefulset_ready "$ns" 3
+  wait_pvc_bound "$ns" 3 || fail "PVCs did not bind in $ns"
+  ensure_client_pod "$ns"
+  valkey_credentials "$ns"
+  wait_for 120 assert_proxy_ping "$ns" \
+    || fail "proxy PING did not become ready in $ns"
+
+  key="persistence:$(date +%s)"
+  value="survives-full-restart"
+  log "write $key through the proxy"
+  assert_proxy_set_get "$ns" "$key" "$value" \
+    || fail "could not write before scale-down"
+  acked=$(proxy_valkey_cli "$ns" wait 1 5000 | tr -d '\r\n')
+  case "$acked" in
+    '' | *[!0-9]*) fail "WAIT did not return an acknowledgement count" ;;
+  esac
+  [ "$acked" -ge 1 ] || fail "no replica acknowledged the write"
+
+  log "assert AOF is enabled and non-empty after the write"
+  assert_aof_enabled "$ns" drycc-valkey-0 \
+    || fail "AOF is not enabled and non-empty before the restart"
+
+  log "scale the StatefulSet to zero"
+  upgrade_chart "$ns" "$REPO_ROOT/_tests/values-persistence.yaml" --set replicas=0
+  wait_for 180 no_statefulset_pods "$ns" \
+    || fail "pods did not terminate at replicas=0"
+  wait_pvc_bound "$ns" 3 || fail "PVCs did not remain Bound at replicas=0"
+  log "reset the persisted server/sentinel config, keeping AOF data"
+  reset_persisted_config "$ns"
+
+  log "scale the StatefulSet back to three"
+  upgrade_chart "$ns" "$REPO_ROOT/_tests/values-persistence.yaml" --set replicas=3
+  wait_statefulset_ready "$ns" 3
+  wait_quorum "$ns" 3 || fail "Sentinel quorum did not recover in $ns"
+  wait_replication "$ns" 3 || fail "replication did not recover in $ns"
+  ensure_client_pod "$ns"
+  valkey_credentials "$ns"
+  wait_for 120 assert_proxy_ping "$ns" \
+    || fail "proxy PING did not recover in $ns"
+
+  log "assert AOF is still enabled after the restart"
+  assert_aof_enabled "$ns" drycc-valkey-0 \
+    || fail "AOF is not enabled after the restart"
+  assert_key_value "$ns" "$key" "$value" \
+    || fail "key did not survive the PVC-backed restart"
+  pod_valkey_cli "$ns" drycc-valkey-0 drycc-valkey-server get "$key" \
+    | tr -d '\r\n' | grep -qx "$value" \
+    || fail "pod 0 did not recover the key from its AOF"
+}
+
 selected_scenarios() {
   local -a all=("${CORE_SCENARIOS[@]}")
   if [ "$PROFILE" = "extended" ]; then

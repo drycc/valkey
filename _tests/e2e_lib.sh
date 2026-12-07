@@ -315,21 +315,100 @@ apply_persistence_fixtures() {
 # non-persistent release can never be upgraded into this shape.
 ensure_persistence_install() {
   local index
+  # The persistence namespace is owned by this scenario. Deleting it removes
+  # the release, pods and PVCs atomically, so a previous broken run cannot
+  # leave a PVC stuck behind a finalizer.
+  kubectl delete namespace "$VALKEY_PERSISTENCE_NAMESPACE" \
+    --ignore-not-found --wait=true --timeout=180s || true
   kubectl create namespace "$VALKEY_PERSISTENCE_NAMESPACE" --dry-run=client -o yaml \
     | kubectl apply -f -
-  helm uninstall "$VALKEY_RELEASE" -n "$VALKEY_PERSISTENCE_NAMESPACE" --wait \
-    > /dev/null 2>&1 || true
   for index in 0 1 2; do
-    kubectl -n "$VALKEY_PERSISTENCE_NAMESPACE" delete pvc \
-      "valkey-data-drycc-valkey-$index" --ignore-not-found
-    kubectl delete pv "valkey-e2e-data-$index" --ignore-not-found
+    kubectl delete pv "valkey-e2e-data-$index" --ignore-not-found --wait=false
   done
-  kubectl -n "$VALKEY_PERSISTENCE_NAMESPACE" delete job \
-    valkey-e2e-prepare-data --ignore-not-found
+  wait_for 120 pv_absent \
+    || fail "previous valkey-e2e-data PVs did not disappear"
   apply_persistence_fixtures
   install_chart "$VALKEY_PERSISTENCE_NAMESPACE" \
     "$REPO_ROOT/_tests/values-persistence.yaml"
   wait_statefulset_ready "$VALKEY_PERSISTENCE_NAMESPACE" 3
+}
+
+# pv_absent: the three harness-owned PVs no longer exist.
+pv_absent() {
+  local index
+  for index in 0 1 2; do
+    if [ -n "$(kubectl get pv "valkey-e2e-data-$index" --ignore-not-found \
+      -o name 2> /dev/null)" ]; then
+      return 1
+    fi
+  done
+}
+
+# reset_persisted_config <namespace>: after a full scale-down, remove only the
+# generated server/sentinel config files from the three owned PVCs. The AOF/RDB
+# data directories stay intact, so the restart still proves durable recovery.
+# A full restart with the persisted Sentinel peer list deadlocks on absent peer
+# DNS during ordered StatefulSet startup; that product limitation is documented
+# in _tests/README.md and is not masked by keeping stale configs.
+reset_persisted_config() {
+  local ns=$1
+  local job=valkey-e2e-reset-config
+  local tag=${VERSION:?VERSION is not set; ensure_image must run first}
+  kubectl -n "$ns" delete job "$job" --ignore-not-found --wait=true
+  kubectl -n "$ns" apply -f - << EOF
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: $job
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: reset
+        image: $VALKEY_IMAGE_REPO:$tag
+        imagePullPolicy: IfNotPresent
+        command:
+        - bash
+        - -c
+        - rm -f /data0/server/valkey.conf /data0/sentinel/valkey-sentinel.conf /data1/server/valkey.conf /data1/sentinel/valkey-sentinel.conf /data2/server/valkey.conf /data2/sentinel/valkey-sentinel.conf
+        volumeMounts:
+        - name: data0
+          mountPath: /data0
+        - name: data1
+          mountPath: /data1
+        - name: data2
+          mountPath: /data2
+      volumes:
+      - name: data0
+        persistentVolumeClaim:
+          claimName: valkey-data-drycc-valkey-0
+      - name: data1
+        persistentVolumeClaim:
+          claimName: valkey-data-drycc-valkey-1
+      - name: data2
+        persistentVolumeClaim:
+          claimName: valkey-data-drycc-valkey-2
+EOF
+  kubectl -n "$ns" wait --for=condition=complete "job/$job" --timeout=180s
+  kubectl -n "$ns" delete job "$job" --ignore-not-found --wait=true
+}
+
+# wait_pvc_bound <namespace> <count>: every expected PVC is Bound.
+wait_pvc_bound() {
+  local ns=$1 want=$2 phases total bound
+  phases=$(kubectl -n "$ns" get pvc \
+    -o jsonpath='{range .items[*]}{.status.phase}{"\n"}{end}' 2> /dev/null) || return 1
+  total=$(printf '%s\n' "$phases" | grep -c . || true)
+  bound=$(printf '%s\n' "$phases" | grep -cx 'Bound' || true)
+  [ "$total" -eq "$want" ] && [ "$bound" -eq "$want" ]
+}
+
+# no_statefulset_pods <namespace>: the StatefulSet has no running pods.
+no_statefulset_pods() {
+  local ns=$1
+  [ -z "$(pod_names "$ns")" ]
 }
 
 # ready_pod_count <namespace> <expected>: count Ready drycc-valkey pods.

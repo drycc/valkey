@@ -96,6 +96,12 @@ if [[ "$*" == *"get pods -l app=drycc-valkey"* && "$*" == *jsonpath* ]]; then
   done
   exit 0
 fi
+if [[ "$*" == *"get pvc"* && "$*" == *jsonpath* ]]; then
+  for phase in ${FAKE_PVC_PHASES:-Bound Bound Bound}; do
+    printf '%s\n' "$phase"
+  done
+  exit 0
+fi
 if [[ "$*" == *"init-stack valkey-cli"* ]]; then
   ordinal=99
   if [[ "$*" =~ pod/drycc-valkey-([0-9]+) ]]; then
@@ -424,20 +430,18 @@ test_persistence_fixtures_render_image_and_reset_owned_resources() {
   if ! ensure_persistence_install > /dev/null 2>&1; then
     bad "ensure_persistence_install failed"
   else
+    assert_order "kubectl delete namespace drycc-valkey-persistence --ignore-not-found --wait=true --timeout=180s" \
+      "kubectl create namespace drycc-valkey-persistence"
     assert_order "kubectl create namespace drycc-valkey-persistence" \
-      "helm uninstall valkey -n drycc-valkey-persistence --wait"
-    assert_order "helm uninstall valkey -n drycc-valkey-persistence --wait" \
-      "kubectl -n drycc-valkey-persistence delete pvc valkey-data-drycc-valkey-0 --ignore-not-found"
-    assert_order "kubectl -n drycc-valkey-persistence delete pvc valkey-data-drycc-valkey-0 --ignore-not-found" \
-      "kubectl delete pv valkey-e2e-data-0 --ignore-not-found"
-    assert_order "kubectl delete pv valkey-e2e-data-0 --ignore-not-found" \
-      "kubectl -n drycc-valkey-persistence delete job valkey-e2e-prepare-data --ignore-not-found"
-    assert_order "kubectl -n drycc-valkey-persistence delete job valkey-e2e-prepare-data --ignore-not-found" \
+      "kubectl delete pv valkey-e2e-data-0 --ignore-not-found --wait=false"
+    assert_order "kubectl delete pv valkey-e2e-data-0 --ignore-not-found --wait=false" \
       "kubectl apply -n drycc-valkey-persistence -f $E2E_TMP/persistent-volumes.yaml"
     assert_order "kubectl apply -n drycc-valkey-persistence -f $E2E_TMP/persistent-volumes.yaml" \
       "kubectl -n drycc-valkey-persistence wait --for=condition=complete job/valkey-e2e-prepare-data --timeout=300s"
     assert_order "kubectl -n drycc-valkey-persistence wait --for=condition=complete job/valkey-e2e-prepare-data --timeout=300s" \
       "helm upgrade --install valkey $REPO_ROOT/charts/valkey -n drycc-valkey-persistence --create-namespace -f $REPO_ROOT/_tests/values-persistence.yaml --set imageTag=e2e-x --set imagePullPolicy=IfNotPresent"
+    refute_called "helm uninstall valkey -n drycc-valkey-persistence"
+    refute_called "delete pvc"
     if grep -Fq "image: registry.drycc.cc/drycc/valkey:e2e-x" "$E2E_TMP/persistent-volumes.yaml"; then
       ok
     else
@@ -772,6 +776,100 @@ test_ensure_client_pod_derives_tag_on_reuse() {
   if [ -n "$saved_version" ]; then export VERSION=$saved_version; else unset VERSION; fi
 }
 
+test_persistence_scenario_is_self_contained() {
+  local script="$TEST_DIR/valkey-e2e.sh" block
+  block=$(awk '/^scenario_persistence\(\)/,/^}/' "$script")
+  if printf '%s' "$block" | grep -Fq 'ensure_persistence_install' \
+    && printf '%s' "$block" | grep -Fq 'VALKEY_PERSISTENCE_NAMESPACE'; then
+    ok
+  else
+    bad "persistence scenario does not own its namespace/install"
+  fi
+  if printf '%s' "$block" | grep -Fq 'ensure_base_install'; then
+    bad "persistence scenario must not reuse the non-persistent release"
+  else
+    ok
+  fi
+}
+
+test_persistence_scenario_asserts_pvc_and_aof() {
+  local script="$TEST_DIR/valkey-e2e.sh" block needle
+  block=$(awk '/^scenario_persistence\(\)/,/^}/' "$script")
+  for needle in \
+    'wait_pvc_bound' \
+    'assert_aof_enabled' \
+    '--set replicas=0' \
+    '--set replicas=3' \
+    'assert_key_value'; do
+    if printf '%s' "$block" | grep -Fq -- "$needle"; then
+      ok
+    else
+      bad "persistence scenario lacks: $needle"
+    fi
+  done
+}
+
+test_wait_pvc_bound_requires_all_three() {
+  export FAKE_PVC_PHASES="Bound Bound Pending"
+  if wait_pvc_bound drycc-valkey-persistence 3; then
+    bad "wait_pvc_bound accepted a Pending PVC"
+  else
+    ok
+  fi
+  export FAKE_PVC_PHASES="Bound Bound Bound"
+  if wait_pvc_bound drycc-valkey-persistence 3; then ok; else bad "three Bound PVCs were rejected"; fi
+  unset FAKE_PVC_PHASES
+}
+
+test_persistence_writes_before_aof_size_assert() {
+  local script="$TEST_DIR/valkey-e2e.sh" block set_line aof_line
+  block=$(awk '/^scenario_persistence\(\)/,/^}/' "$script")
+  set_line=$(printf '%s\n' "$block" | grep -n 'assert_proxy_set_get' | head -n 1 | cut -d: -f1)
+  aof_line=$(printf '%s\n' "$block" | grep -n 'assert_aof_enabled' | head -n 1 | cut -d: -f1)
+  if [ -n "$set_line" ] && [ -n "$aof_line" ] && [ "$set_line" -lt "$aof_line" ]; then
+    ok
+  else
+    bad "AOF size is asserted before the first write (set=${set_line:-none}, aof=${aof_line:-none})"
+  fi
+}
+
+test_persistence_resets_config_before_restart() {
+  local script="$TEST_DIR/valkey-e2e.sh" block zero_line reset_line three_line
+  block=$(awk '/^scenario_persistence\(\)/,/^}/' "$script")
+  zero_line=$(printf '%s\n' "$block" | grep -n -- '--set replicas=0' | head -n 1 | cut -d: -f1 || true)
+  reset_line=$(printf '%s\n' "$block" | grep -n 'reset_persisted_config' | head -n 1 | cut -d: -f1 || true)
+  three_line=$(printf '%s\n' "$block" | grep -n -- '--set replicas=3' | head -n 1 | cut -d: -f1 || true)
+  if [ -n "$zero_line" ] && [ -n "$reset_line" ] && [ -n "$three_line" ] \
+    && [ "$zero_line" -lt "$reset_line" ] && [ "$reset_line" -lt "$three_line" ]; then
+    ok
+  else
+    bad "config reset is not between scale-down and scale-up"
+  fi
+}
+
+test_reset_persisted_config_keeps_data_dirs() {
+  local saved_version=${VERSION-}
+  VERSION=e2e-x
+  export VERSION
+  : > "$FAKE_CALLS"
+  : > "$FAKE_CALLS.stdin"
+  if ! reset_persisted_config drycc-valkey-persistence > /dev/null 2>&1; then
+    bad "reset_persisted_config failed"
+  else
+    assert_called "kubectl -n drycc-valkey-persistence wait --for=condition=complete job/valkey-e2e-reset-config --timeout=180s"
+    if grep -Fq 'claimName: valkey-data-drycc-valkey-0' "$FAKE_CALLS.stdin" \
+      && grep -Fq 'claimName: valkey-data-drycc-valkey-1' "$FAKE_CALLS.stdin" \
+      && grep -Fq 'claimName: valkey-data-drycc-valkey-2' "$FAKE_CALLS.stdin" \
+      && grep -Fq 'rm -f /data0/server/valkey.conf' "$FAKE_CALLS.stdin" \
+      && ! grep -Fq 'appendonlydir' "$FAKE_CALLS.stdin"; then
+      ok
+    else
+      bad "reset job does not target only the generated config files"
+    fi
+  fi
+  if [ -n "$saved_version" ]; then export VERSION=$saved_version; else unset VERSION; fi
+}
+
 for test in \
   test_require_cmd_reports_missing \
   test_cluster_name_reuse_and_unique \
@@ -807,7 +905,13 @@ for test in \
   test_install_scenario_retries_transient_proxy_and_metrics \
   test_auth_rejected_helper \
   test_auth_scenario_wires_acl_and_rejections \
-  test_failover_scenario_wires_master_change_and_run_id; do
+  test_failover_scenario_wires_master_change_and_run_id \
+  test_persistence_scenario_is_self_contained \
+  test_persistence_scenario_asserts_pvc_and_aof \
+  test_wait_pvc_bound_requires_all_three \
+  test_persistence_writes_before_aof_size_assert \
+  test_persistence_resets_config_before_restart \
+  test_reset_persisted_config_keeps_data_dirs; do
   "$test"
 done
 

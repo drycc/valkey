@@ -126,10 +126,10 @@ Bash 负责编排；API 断言用 `kubectl exec ... init-stack valkey-cli`；HTT
    - 断言重建后的旧 master Pod 以 `role:slave`、`master_link_status:up` 回归，且 `master_host` 指向新主。
 
 4. `persistence`（独立 namespace，自包含）
-   - StatefulSet 的 `spec.volumeClaimTemplates` 不可变，不能从非持久化 release 升级得到，因此本场景不复用 `ensure_base_install`：在 `drycc-valkey-persistence` 中卸载本 harness 可能遗留的 release，删除它拥有的 PVC，应用 `persistent-volumes.yaml` 并等待准备 Job 完成，然后用 `values-persistence.yaml` 首次安装（PVC、静态 PV、`size=1Gi`、grace period 20 秒）。
-   - 等待 3 个 Pod Ready、3 个 PVC `Bound`；执行 `INFO persistence`，断言 `aof_enabled:1` 且 `aof_current_size` 大于 0（AOF 已启用并写入；RDB 也可能存在，但启用 AOF 时恢复走 AOF）。
-   - 经代理写入唯一 key，并等待复制确认。
+   - StatefulSet 的 `spec.volumeClaimTemplates` 不可变，不能从非持久化 release 升级得到，因此本场景不复用 `ensure_base_install`：删除本 harness 拥有的整个 `drycc-valkey-persistence` namespace（原子清理 release/Pod/PVC，避免遗留 PVC finalizer）、删除三个 owned PV、重建 namespace，应用 `persistent-volumes.yaml` 并等待准备 Job 完成，然后用 `values-persistence.yaml` 首次安装（PVC、静态 PV、`size=1Gi`、grace period 20 秒）。
+   - 等待 3 个 Pod Ready、3 个 PVC `Bound`；经代理写入唯一 key 并用 `WAIT 1 5000` 确认至少一个副本；然后执行 `INFO persistence`，断言 `aof_enabled:1` 且 `aof_current_size` 大于 0（AOF 已启用并写入；RDB 也可能存在，但启用 AOF 时恢复走 AOF）。
    - `helm upgrade` 到 `replicas=0`，等待所有 Pod 消失、PVC 仍为 `Bound`。
+   - **配置重置（实现中发现的产品限制）**：缩容到 0 后，PVC 上持久化的 Sentinel peer 列表会在有序扩容时对尚不存在的 `drycc-valkey-N.drycc-valkey` 做 DNS 解析，阻塞 Sentinel 并让探针超时，形成启动死锁。E2E 用一个 Job 只删除每个 PVC 上的 `/data/N/server/valkey.conf` 和 `/data/N/sentinel/valkey-sentinel.conf`，保留 `appendonlydir`/RDB；这样验证的是数据面的 AOF/PVC 恢复，配置持久化的限制记录为产品 finding，不由 E2E 掩盖。
    - 再升级回 `replicas=3`（同一持久化 values），等待 3 个 Pod Ready、Sentinel quorum 和复制恢复；再次断言 `aof_enabled:1`。
    - 经代理读取之前的 key，值必须一致；在 pod 0 的 server 上直接读取也必须一致。证明数据从 PVC 上的 AOF 恢复，而不是进程内状态或复制残留。
    - 该场景自带安装，`E2E_ONLY=persistence` 可直接在空集群或 REUSE 集群上运行；它只清理自己 namespace 内的资源。
@@ -158,7 +158,7 @@ Bash 负责编排；API 断言用 `kubectl exec ... init-stack valkey-cli`；HTT
 - `build_and_load`：唯一的 `VERSION`，执行 `make podman-build`，`podman save` + `kind load image-archive`（3 次重试），`crictl images` 验证精确的 `repository:tag`。
 - `install_chart` / `upgrade_chart <values>`：先 `helm dependency build`；`upgrade_chart` 在 `VERSION` 未设置时从 live Deployment 推导 tag；始终传 `imagePullPolicy=IfNotPresent`。所有 release/客户端 helper 接受 `VALKEY_NAMESPACE`（默认 `drycc-valkey`；持久化场景为 `drycc-valkey-persistence`）。
 - `ensure_base_install`：release 已存在则复用并等待 Ready，否则走完整安装。
-- `ensure_persistence_install`：只用于持久化 namespace；卸载遗留 release、删除它拥有的 PVC、应用 PV fixture、等待准备 Job 完成、首次安装 `values-persistence.yaml`。绝不把非持久化 release 升级成带 `volumeClaimTemplates` 的 release。
+- `ensure_persistence_install`：只用于持久化 namespace；删除本 harness 拥有的 namespace（原子清理 release/Pod/PVC）、删除三个 owned PV 并等待消失、重建 namespace、应用 PV fixture、等待准备 Job 完成、首次安装 `values-persistence.yaml`。绝不把非持久化 release 升级成带 `volumeClaimTemplates` 的 release。
 - `registry` 风格的凭据 helper：`valkey_credentials` 从 `valkey-creds` base64 解码到 `VALKEY_USERNAME`/`VALKEY_PASSWORD`，永不打印。
 - `client_valkey_cli`：`kubectl exec drycc-valkey-e2e-client -- init-stack valkey-cli ...`；密码通过 `-a` 传入但永不出现在日志/错误信息中。
 - `sentinel_master`、`server_role`、`server_run_id`、`proxy_run_id`、`assert_proxy_ping`、`assert_proxy_set_get`、`wait_quorum`、`wait_replication`、`wait_statefulset_ready`、`master_pod`。
@@ -207,7 +207,8 @@ Bash 负责编排；API 断言用 `kubectl exec ... init-stack valkey-cli`；HTT
 - **集群内客户端 Pod**，复用同一个 Valkey 镜像，而不是宿主 port-forward + 宿主 `valkey-cli`：真实覆盖 headless Service DNS 和 `drycc-valkey:16379`；少一个预加载镜像。
 - **PVC 用静态 hostPath PV**，不引入 local-path-provisioner；kind 单节点足以验证 AOF 跨 Pod 重建。
 - **持久化场景使用独立 namespace 并首次安装**：StatefulSet 的 `volumeClaimTemplates` 不可变，无法从默认 release 升级得到；独立 namespace 让核心/扩展/单场景复用互不污染，也不影响基础 release 的默认（无持久化）路径。
-- **持久化验收标准是 PVC 上的 AOF 恢复**：场景在关闭前后断言 `INFO persistence` 的 `aof_enabled:1` 和 `aof_current_size>0`，再验证 key 跨完整重启存活；RDB 文件可能同时存在，但启用 AOF 时 Valkey 从 AOF 恢复，因此不接受仅凭 key 存活而没有 AOF 断言的结论。
+- **持久化验收标准是 PVC 上的 AOF 恢复**：场景在写入后断言 `INFO persistence` 的 `aof_enabled:1` 和 `aof_current_size>0`，再验证 key 跨完整重启存活；RDB 文件可能同时存在，但启用 AOF 时 Valkey 从 AOF 恢复，因此不接受仅凭 key 存活而没有 AOF 断言的结论。
+- **持久化重启前重置生成的配置**：缩容到 0 后，持久化的 Sentinel peer 列表会让有序扩容对不存在的主机名做 DNS 解析并阻塞探针，形成启动死锁（已作为产品 finding 记录）。E2E 用 Job 只删除 `server/valkey.conf` 与 `sentinel/valkey-sentinel.conf`，保留 AOF/RDB，因此验证数据面持久化而不是把配置持久化的缺陷当成通过。
 - **优雅切换进核心档，强制切换进扩展档**：前者走生产 preStop 路径且较快；后者受 60 秒 `down-after` 约束，只放 main/tag/cron。
 - **发布等待 E2E**，与 Registry 一致。
 - **Chart 渲染回归独立于集群**（`make test-chart`），在 PR 上即使 E2E agent 不可用也能快速验证 Chart 形状。
@@ -227,6 +228,7 @@ Bash 负责编排；API 断言用 `kubectl exec ... init-stack valkey-cli`；HTT
 - **PVC 绑定依赖静态 PV**：PV 名称/class/容量必须与 `values-persistence.yaml` 一致；准备 Job 必须早于 Chart 安装；持久化 release 必须在独立 namespace 首次安装，不能通过升级默认 release 启用。
 - **kind 单节点**：Pod 被驱逐/重建都在同一节点，无法验证跨节点反亲和；这是刻意的单节点 fixture。
 - **缩容到 0 的 preStop**：master 无副本可提升时会等 preStop 超时；持久化 values 的 20 秒 grace period 把这个代价限制在可接受范围。
+- **持久化配置的全量重启死锁**：PVC 上持久化的 Sentinel peer 列表在有序扩容时会解析尚不存在的 Pod 主机名并阻塞探针；E2E 在缩容后重置生成的配置文件，保留 AOF 数据，产品侧修复留作后续。若修复启动脚本，应重新评估这个重置步骤。
 - **共享 e2e agent 容量**：构建镜像 + kind + 5 副本扩展场景比纯渲染门禁重；核心档保持 3 副本、单集群。
 
 ## 12. 交付顺序
