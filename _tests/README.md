@@ -57,6 +57,22 @@ non-zero `aof_current_size`, scales to `replicas=0`, asserts the PVCs stay
 `sentinel/valkey-sentinel.conf` on the PVCs, scales back to 3, and asserts the
 key is recovered through the proxy and on pod 0's AOF.
 
+Extended scenarios (each starts with the base install):
+
+- `scale`: durably write a key (two replica acknowledgements), scale to 5,
+  assert 5 Ready pods, quorum and replication, then scale back to 3 and assert
+  the key reads.
+- `upgrade`: record the `valkey-creds` password, durably write a key, run an
+  idempotent `helm upgrade`, assert the password is unchanged and the release
+  is deployed, then `kubectl rollout restart` the StatefulSet and assert
+  quorum, replication, proxy routing and the key after the rolling restart.
+- `force-failover`: record the master's `run_id`, force-delete the master pod
+  (`--grace-period=0 --force`), wait for a master process with a different
+  `run_id` (the same ordinal can be re-elected), then assert readiness,
+  quorum, replication, proxy routing and that new writes work. It deliberately
+  does not assert that a pre-kill write survives: async replication may lose
+  it, which is a documented Valkey property, not a test failure.
+
 ## Product findings
 
 - **Persisted Sentinel peer list deadlocks a full restart.** With
@@ -81,6 +97,11 @@ key is recovered through the proxy and on pod 0's AOF.
 - `E2E_ONLY=persistence`: `PASS persistence`; AOF size non-zero after the
   write, PVCs stay Bound at `replicas=0`, and the key is recovered after the
   config reset and scale-up.
+- `E2E_ONLY=scale`: `PASS scale`; 5/5 then 3/3 with quorum and replication.
+- `E2E_ONLY=upgrade`: `PASS upgrade`; password unchanged after an idempotent
+  upgrade, and the key survives the rolling restart.
+- `E2E_ONLY=force-failover`: `PASS force-failover`; a new master process was
+  elected and the proxy accepted new writes.
 
 ### Harness unit tests
 

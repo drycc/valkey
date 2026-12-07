@@ -147,7 +147,7 @@ scenario_failover() {
 
 scenario_persistence() {
   local ns=$VALKEY_PERSISTENCE_NAMESPACE
-  local key value acked
+  local key value
   ensure_image
   ensure_persistence_install
   wait_statefulset_ready "$ns" 3
@@ -160,13 +160,8 @@ scenario_persistence() {
   key="persistence:$(date +%s)"
   value="survives-full-restart"
   log "write $key through the proxy"
-  assert_proxy_set_get "$ns" "$key" "$value" \
-    || fail "could not write before scale-down"
-  acked=$(proxy_valkey_cli "$ns" wait 1 5000 | tr -d '\r\n')
-  case "$acked" in
-    '' | *[!0-9]*) fail "WAIT did not return an acknowledgement count" ;;
-  esac
-  [ "$acked" -ge 1 ] || fail "no replica acknowledged the write"
+  assert_proxy_set_get_acked "$ns" "$key" "$value" 2 \
+    || fail "could not durably write before scale-down"
 
   log "assert AOF is enabled and non-empty after the write"
   assert_aof_enabled "$ns" drycc-valkey-0 \
@@ -198,6 +193,111 @@ scenario_persistence() {
   pod_valkey_cli "$ns" drycc-valkey-0 drycc-valkey-server get "$key" \
     | tr -d '\r\n' | grep -qx "$value" \
     || fail "pod 0 did not recover the key from its AOF"
+}
+
+scenario_scale() {
+  ensure_base_install
+  ensure_client_pod "$VALKEY_NAMESPACE"
+  valkey_credentials "$VALKEY_NAMESPACE"
+  wait_for 120 assert_proxy_ping "$VALKEY_NAMESPACE" \
+    || fail "proxy PING did not become ready for the scale check"
+
+  local key
+  key="scale:$(date +%s)"
+  assert_proxy_set_get_acked "$VALKEY_NAMESPACE" "$key" "three" 2 \
+    || fail "could not durably write before scaling up"
+
+  log "scale the StatefulSet to five"
+  upgrade_chart "$VALKEY_NAMESPACE" "$REPO_ROOT/_tests/values.yaml" --set replicas=5
+  wait_statefulset_ready "$VALKEY_NAMESPACE" 5
+  wait_quorum "$VALKEY_NAMESPACE" 5 || fail "Sentinel quorum did not reach five"
+  wait_replication "$VALKEY_NAMESPACE" 5 || fail "replication did not reach five"
+  assert_proxy_routes_master "$VALKEY_NAMESPACE" \
+    || fail "proxy does not route to the master at five replicas"
+
+  log "scale the StatefulSet back to three"
+  upgrade_chart "$VALKEY_NAMESPACE" "$REPO_ROOT/_tests/values.yaml" --set replicas=3
+  wait_statefulset_ready "$VALKEY_NAMESPACE" 3
+  wait_quorum "$VALKEY_NAMESPACE" 3 || fail "Sentinel quorum did not return to three"
+  wait_replication "$VALKEY_NAMESPACE" 3 || fail "replication did not return to three"
+  assert_key_value "$VALKEY_NAMESPACE" "$key" "three" \
+    || fail "key written at three replicas was lost across scaling"
+}
+
+scenario_upgrade() {
+  ensure_base_install
+  ensure_client_pod "$VALKEY_NAMESPACE"
+  valkey_credentials "$VALKEY_NAMESPACE"
+  wait_for 120 assert_proxy_ping "$VALKEY_NAMESPACE" \
+    || fail "proxy PING did not become ready for the upgrade check"
+
+  local before after key release_status
+  key="upgrade:$(date +%s)"
+  before=$(kubectl -n "$VALKEY_NAMESPACE" get secret valkey-creds \
+    -o jsonpath='{.data.password}') \
+    || fail "could not read the current valkey-creds password"
+  assert_proxy_set_get_acked "$VALKEY_NAMESPACE" "$key" "before-upgrade" 2 \
+    || fail "could not durably write before the upgrade"
+
+  log "run an idempotent helm upgrade with the same values"
+  upgrade_chart "$VALKEY_NAMESPACE" "$REPO_ROOT/_tests/values.yaml"
+  after=$(kubectl -n "$VALKEY_NAMESPACE" get secret valkey-creds \
+    -o jsonpath='{.data.password}') \
+    || fail "could not read valkey-creds after the upgrade"
+  [ "$before" = "$after" ] \
+    || fail "helm upgrade changed the valkey-creds password"
+  release_status=$(helm status "$VALKEY_RELEASE" -n "$VALKEY_NAMESPACE") \
+    || fail "could not read the valkey release status"
+  printf '%s\n' "$release_status" | grep -q '^STATUS: deployed$' \
+    || fail "valkey release is not deployed after the upgrade"
+  wait_statefulset_ready "$VALKEY_NAMESPACE" 3
+  assert_key_value "$VALKEY_NAMESPACE" "$key" "before-upgrade" \
+    || fail "key written before the upgrade was lost"
+
+  log "roll the StatefulSet (rolling restart with preStop failover)"
+  kubectl -n "$VALKEY_NAMESPACE" rollout restart statefulset/drycc-valkey
+  wait_statefulset_ready "$VALKEY_NAMESPACE" 3
+  wait_quorum "$VALKEY_NAMESPACE" 3 || fail "Sentinel quorum did not recover"
+  wait_replication "$VALKEY_NAMESPACE" 3 || fail "replication did not recover"
+  assert_proxy_routes_master "$VALKEY_NAMESPACE" \
+    || fail "proxy does not route to the master after the restart"
+  assert_key_value "$VALKEY_NAMESPACE" "$key" "before-upgrade" \
+    || fail "key did not survive the rolling restart"
+  assert_proxy_set_get "$VALKEY_NAMESPACE" "$key:after" "after-upgrade" \
+    || fail "proxy cannot write after the rolling restart"
+}
+
+scenario_force_failover() {
+  ensure_base_install
+  ensure_client_pod "$VALKEY_NAMESPACE"
+  valkey_credentials "$VALKEY_NAMESPACE"
+  wait_for 120 assert_proxy_ping "$VALKEY_NAMESPACE" \
+    || fail "proxy PING did not become ready for the forced failover"
+
+  local old_master new_master old_run_id key
+  old_master=$(master_pod "$VALKEY_NAMESPACE") \
+    || fail "could not identify the current master"
+  old_run_id=$(server_run_id "$VALKEY_NAMESPACE" "$old_master") \
+    || fail "could not read the current master run_id"
+  key="force-failover:$(date +%s)"
+
+  log "force-delete master pod $old_master (no preStop)"
+  kubectl -n "$VALKEY_NAMESPACE" delete pod "$old_master" \
+    --grace-period=0 --force \
+    || fail "could not force-delete master pod $old_master"
+  new_master=$(wait_master_run_id_change "$VALKEY_NAMESPACE" "$old_run_id" 240) \
+    || fail "Sentinel did not promote a new master process after the forced kill"
+  log "new master process is in pod $new_master"
+
+  wait_statefulset_ready "$VALKEY_NAMESPACE" 3
+  wait_quorum "$VALKEY_NAMESPACE" 3 || fail "Sentinel quorum did not recover"
+  wait_replication "$VALKEY_NAMESPACE" 3 || fail "replication did not recover"
+  assert_proxy_routes_master "$VALKEY_NAMESPACE" \
+    || fail "proxy does not route to the promoted master"
+  # Async replication may lose the last acknowledged write on a forced kill;
+  # this scenario asserts recovery and a writable new master, not zero loss.
+  assert_proxy_set_get "$VALKEY_NAMESPACE" "$key" "after-force-failover" \
+    || fail "proxy cannot write after the forced failover"
 }
 
 selected_scenarios() {

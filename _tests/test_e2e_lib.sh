@@ -148,7 +148,7 @@ if [[ "$*" == *"init-stack valkey-cli"* ]]; then
       fi
       exit 0
       ;;
-    *" wait 1 5000"*) printf '1\n'; exit 0 ;;
+    *" wait "*) printf '%s\n' "${FAKE_WAIT_ACKS:-1}"; exit 0 ;;
     *" ping") printf '%s\n' "${FAKE_PING:-PONG}"; exit 0 ;;
     *" set "*) printf 'OK\n'; exit 0 ;;
     *" get "*) printf '%s\n' "${FAKE_VALUE:-value}"; exit 0 ;;
@@ -870,6 +870,115 @@ test_reset_persisted_config_keeps_data_dirs() {
   if [ -n "$saved_version" ]; then export VERSION=$saved_version; else unset VERSION; fi
 }
 
+test_scale_scenario_wires_five_then_three() {
+  local script="$TEST_DIR/valkey-e2e.sh" block needle
+  block=$(awk '/^scenario_scale\(\)/,/^}/' "$script")
+  for needle in \
+    '--set replicas=5' \
+    'wait_quorum "$VALKEY_NAMESPACE" 5' \
+    'wait_replication "$VALKEY_NAMESPACE" 5' \
+    '--set replicas=3' \
+    'assert_key_value'; do
+    if printf '%s' "$block" | grep -Fq -- "$needle"; then
+      ok
+    else
+      bad "scale scenario lacks: $needle"
+    fi
+  done
+}
+
+test_upgrade_scenario_preserves_secret_and_restarts() {
+  local script="$TEST_DIR/valkey-e2e.sh" block needle
+  block=$(awk '/^scenario_upgrade\(\)/,/^}/' "$script")
+  for needle in \
+    'data.password' \
+    'upgrade_chart' \
+    'rollout restart statefulset/drycc-valkey' \
+    'wait_replication' \
+    'assert_key_value'; do
+    if printf '%s' "$block" | grep -Fq -- "$needle"; then
+      ok
+    else
+      bad "upgrade scenario lacks: $needle"
+    fi
+  done
+}
+
+test_force_failover_uses_grace_zero_and_bounded_wait() {
+  local script="$TEST_DIR/valkey-e2e.sh" block needle
+  block=$(awk '/^scenario_force_failover\(\)/,/^}/' "$script")
+  for needle in \
+    '--grace-period=0 --force' \
+    'server_run_id "$VALKEY_NAMESPACE" "$old_master"' \
+    'wait_master_run_id_change "$VALKEY_NAMESPACE" "$old_run_id" 240' \
+    'assert_proxy_set_get "$VALKEY_NAMESPACE" "$key" "after-force-failover"'; do
+    if printf '%s' "$block" | grep -Fq -- "$needle"; then
+      ok
+    else
+      bad "force-failover scenario lacks: $needle"
+    fi
+  done
+  if printf '%s' "$block" | grep -Fq 'assert_key_value "$VALKEY_NAMESPACE" "$key"'; then
+    bad "force-failover must not assert async data survival"
+  else
+    ok
+  fi
+}
+
+test_wait_master_run_id_change() {
+  export FAKE_MASTER_ORDINAL=0
+  export FAKE_RUN_ID=aaaa
+  if wait_master_run_id_change drycc-valkey aaaa 2 > /dev/null 2>&1; then
+    bad "the unchanged run_id was accepted"
+  else
+    ok
+  fi
+  export FAKE_RUN_ID=bbbb
+  if [ "$(wait_master_run_id_change drycc-valkey aaaa 2)" = "drycc-valkey-0" ]; then
+    ok
+  else
+    bad "a changed run_id did not return the new master"
+  fi
+  unset FAKE_RUN_ID FAKE_MASTER_ORDINAL
+}
+
+test_scale_scenario_acks_before_scaling() {
+  local script="$TEST_DIR/valkey-e2e.sh" block
+  block=$(awk '/^scenario_scale\(\)/,/^}/' "$script")
+  if printf '%s' "$block" | grep -Fq 'assert_proxy_set_get_acked'; then
+    ok
+  else
+    bad "scale scenario does not wait for a replica acknowledgement before scaling"
+  fi
+}
+
+test_proxy_acked_requires_configured_count() {
+  export FAKE_VALUE=three
+  export FAKE_WAIT_ACKS=1
+  if assert_proxy_set_get_acked drycc-valkey key three 2; then
+    bad "one acknowledgement satisfied a two-replica requirement"
+  else
+    ok
+  fi
+  export FAKE_WAIT_ACKS=2
+  if assert_proxy_set_get_acked drycc-valkey key three 2; then
+    ok
+  else
+    bad "two acknowledgements were rejected"
+  fi
+  unset FAKE_VALUE FAKE_WAIT_ACKS
+}
+
+test_upgrade_scenario_captures_helm_status_before_grep() {
+  local script="$TEST_DIR/valkey-e2e.sh" block
+  block=$(awk '/^scenario_upgrade\(\)/,/^}/' "$script")
+  if printf '%s' "$block" | grep -Fq 'release_status=$(helm status'; then
+    ok
+  else
+    bad "upgrade scenario pipes helm status directly into grep (SIGPIPE under pipefail)"
+  fi
+}
+
 for test in \
   test_require_cmd_reports_missing \
   test_cluster_name_reuse_and_unique \
@@ -911,7 +1020,14 @@ for test in \
   test_wait_pvc_bound_requires_all_three \
   test_persistence_writes_before_aof_size_assert \
   test_persistence_resets_config_before_restart \
-  test_reset_persisted_config_keeps_data_dirs; do
+  test_reset_persisted_config_keeps_data_dirs \
+  test_scale_scenario_wires_five_then_three \
+  test_upgrade_scenario_preserves_secret_and_restarts \
+  test_force_failover_uses_grace_zero_and_bounded_wait \
+  test_scale_scenario_acks_before_scaling \
+  test_proxy_acked_requires_configured_count \
+  test_upgrade_scenario_captures_helm_status_before_grep \
+  test_wait_master_run_id_change; do
   "$test"
 done
 

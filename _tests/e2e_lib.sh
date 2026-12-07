@@ -648,6 +648,19 @@ assert_proxy_set_get() {
   assert_key_value "$ns" "$key" "$value"
 }
 
+# assert_proxy_set_get_acked <namespace> <key> <value> [replicas]: write, read
+# back, and require at least <replicas> replica acknowledgements (default 1)
+# before a disruptive operation.
+assert_proxy_set_get_acked() {
+  local ns=$1 key=$2 value=$3 replicas=${4:-1} acked
+  assert_proxy_set_get "$ns" "$key" "$value" || return 1
+  acked=$(proxy_valkey_cli "$ns" wait "$replicas" 5000 | tr -d '\r\n') || return 1
+  case "$acked" in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  [ "$acked" -ge "$replicas" ]
+}
+
 # quorum_ok <namespace>: every Sentinel reports an OK quorum.
 quorum_ok() {
   local ns=$1 pod
@@ -736,6 +749,26 @@ wait_master_change() {
     if [ -n "$new" ] && [ "$new" != "$old" ]; then
       printf '%s' "$new"
       return 0
+    fi
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep 2
+  done
+}
+
+# wait_master_run_id_change <namespace> <old-run-id> <timeout-seconds>: print
+# the pod whose server reports a different run_id from <old-run-id>. Forced
+# failure can re-elect the same ordinal, so the run_id (process identity), not
+# the pod name, is the stable signal.
+wait_master_run_id_change() {
+  local ns=$1 old_run=$2 deadline=$((SECONDS + $3)) master run
+  while :; do
+    master=$(master_pod "$ns" 2> /dev/null) || master=
+    if [ -n "$master" ]; then
+      run=$(server_run_id "$ns" "$master") || run=
+      if [ -n "$run" ] && [ "$run" != "$old_run" ]; then
+        printf '%s' "$master"
+        return 0
+      fi
     fi
     [ "$SECONDS" -lt "$deadline" ] || return 1
     sleep 2

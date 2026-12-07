@@ -137,18 +137,18 @@ Bash 负责编排；API 断言用 `kubectl exec ... init-stack valkey-cli`；HTT
 **扩展档（push/tag/cron）**：`scale → upgrade → force-failover`，每个场景先 `ensure_base_install`。
 
 5. `scale`
-   - `helm upgrade -f values.yaml --set replicas=5`，等待 5 个 Pod Ready、Sentinel quorum、1 master + 4 slave 全部 `master_link_status:up`，代理可读写。
+   - 经代理**持久写入** key（`WAIT 2 5000`，3 副本时要求两个副本确认），再 `helm upgrade -f values.yaml --set replicas=5`；等待 5 个 Pod Ready、Sentinel quorum、1 master + 4 slave 全部 `master_link_status:up`，代理可读写。
    - 升级回 `replicas=3`，等待 3/3、拓扑恢复，之前写入的 key 仍可读。
 
 6. `upgrade`
-   - 记录 `valkey-creds` 的密码与 Helm revision；用同一 values 再执行一次 `helm upgrade`。
-   - 断言密码未变、release 仍为 `deployed`、Pod 无需重建（或重建后仍 Ready）、数据仍可读。
+   - 记录 `valkey-creds` 的密码；经代理持久写入 key（`WAIT 2 5000`）；用同一 values 再执行一次 `helm upgrade`。
+   - 断言密码未变、release 仍为 `deployed`（先捕获 `helm status` 再 grep，避免 `pipefail` 下的 SIGPIPE）、数据仍可读。
    - 执行 `kubectl rollout restart statefulset/drycc-valkey`，等待逐个 Pod 滚动完成（含 master 的 preStop 受控切换），断言 3/3、拓扑健康、代理可读写、之前的数据仍可读。
 
 7. `force-failover`
-   - 确定 master，经代理写入 key 并用 `WAIT 1 5000` 确认至少一个副本已确认。
-   - `kubectl delete pod <master> --grace-period=0 --force`。
-   - 按生产 `down-after-milliseconds 60000` / `failover-timeout 180000` 做最长 240 秒的有界等待；断言 Sentinel 提升新主、代理 `run_id` 跟随、旧 Pod 以副本回归、服务可读写。
+   - 记录当前 master Pod 的 `run_id`，`kubectl delete pod <master> --grace-period=0 --force`。
+   - 按生产 `down-after-milliseconds 60000` / `failover-timeout 180000` 做最长 240 秒的有界等待；断言出现 `run_id` 不同的新 master 进程、3/3 Ready、quorum、复制、代理 `run_id` 跟随，并验证新的写入成功。
+   - **不要求旧 Pod 以副本回归，也不断言强杀前的写入存活**：强制删除后同一个 ordinal 可能被重新选主，且异步复制允许丢失最后一次已确认写入（README 已记录）。该场景验证可用性恢复，数据零丢失由优雅 failover 场景验证。
    - 该场景只放扩展档，避免拖慢 PR。
 
 ### 8.4 关键 helper 契约
@@ -210,6 +210,8 @@ Bash 负责编排；API 断言用 `kubectl exec ... init-stack valkey-cli`；HTT
 - **持久化验收标准是 PVC 上的 AOF 恢复**：场景在写入后断言 `INFO persistence` 的 `aof_enabled:1` 和 `aof_current_size>0`，再验证 key 跨完整重启存活；RDB 文件可能同时存在，但启用 AOF 时 Valkey 从 AOF 恢复，因此不接受仅凭 key 存活而没有 AOF 断言的结论。
 - **持久化重启前重置生成的配置**：缩容到 0 后，持久化的 Sentinel peer 列表会让有序扩容对不存在的主机名做 DNS 解析并阻塞探针，形成启动死锁（已作为产品 finding 记录）。E2E 用 Job 只删除 `server/valkey.conf` 与 `sentinel/valkey-sentinel.conf`，保留 AOF/RDB，因此验证数据面持久化而不是把配置持久化的缺陷当成通过。
 - **优雅切换进核心档，强制切换进扩展档**：前者走生产 preStop 路径且较快；后者受 60 秒 `down-after` 约束，只放 main/tag/cron。
+- **破坏性操作前要求副本确认**：`persistence`、`scale`、`upgrade` 写入后使用 `WAIT 2 5000`；强制切换只验证恢复和新写入，不承诺异步复制下的数据零丢失。
+- **强制切换用 `run_id` 而不是 Pod 名判断新主**：强制删除后同一个 ordinal 可能被重新选主，进程身份比 Pod 名可靠。
 - **发布等待 E2E**，与 Registry 一致。
 - **Chart 渲染回归独立于集群**（`make test-chart`），在 PR 上即使 E2E agent 不可用也能快速验证 Chart 形状。
 
