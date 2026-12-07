@@ -1,0 +1,52 @@
+imageOrg: "drycc"
+imagePullPolicy: "IfNotPresent"
+imageTag: "canary"
+imageRegistry: "registry.drycc.cc"
+clusterDomain: "cluster.local"
+
+diagnosticMode:
+  enabled: false
+  command:
+    - sleep
+  args:
+    - infinity
+
+nodeAffinityPreset:
+  key: "drycc.cc/node"
+  type: "soft"
+  values:
+  - "true"
+
+podAffinityPreset:
+  type: ""
+  extraMatchLabels:
+    security: "drycc-security"
+
+podAntiAffinityPreset:
+  type: "soft"
+  extraMatchLabels:
+    app: "drycc-valkey"
+
+replicas: 3
+
+service:
+  annotations: {}
+
+proxy:
+  resources: {}
+
+server:
+  resources: {}
+
+sentinel:
+  resources: {}
+
+persistence:
+  enabled: true
+  size: 1Gi
+  storageClass: "valkey-e2e-local"
+
+username: "e2e-admin"
+password: 'e2e-Passw0rd_~!$&*+=-'
+
+terminationGracePeriodSeconds: 20

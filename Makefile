@@ -9,7 +9,7 @@ PLATFORM ?= linux/amd64,linux/arm64
 
 include versioning.mk
 
-SHELL_SCRIPTS = $(wildcard _test/*.sh) rootfs/bin/valkey-start rootfs/scripts/*
+SHELL_SCRIPTS = $(wildcard _test/*.sh _tests/*.sh) rootfs/bin/valkey-start rootfs/scripts/*
 
 # The following variables describe the containerized development environment
 # and other build options
@@ -37,3 +37,6 @@ test-config:
 
 test-style:
 	${DEV_ENV_CMD} shellcheck $(SHELL_SCRIPTS)
+
+test-chart:
+	./_tests/test_chart.sh

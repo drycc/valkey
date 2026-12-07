@@ -1,0 +1,78 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: valkey-e2e-data-0
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes:
+  - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: valkey-e2e-local
+  hostPath:
+    path: /tmp/valkey-e2e-data/0
+    type: Directory
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: valkey-e2e-data-1
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes:
+  - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: valkey-e2e-local
+  hostPath:
+    path: /tmp/valkey-e2e-data/1
+    type: Directory
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: valkey-e2e-data-2
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes:
+  - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: valkey-e2e-local
+  hostPath:
+    path: /tmp/valkey-e2e-data/2
+    type: Directory
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: valkey-e2e-prepare-data
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+      containers:
+      - name: prepare
+        image: __VALKEY_IMAGE__
+        imagePullPolicy: IfNotPresent
+        command:
+        - bash
+        - -c
+        - >-
+          rm -rf /tmp/valkey-e2e-data/0 /tmp/valkey-e2e-data/1
+          /tmp/valkey-e2e-data/2 &&
+          mkdir -p /tmp/valkey-e2e-data/0 /tmp/valkey-e2e-data/1
+          /tmp/valkey-e2e-data/2 &&
+          chown -R 1001:1001 /tmp/valkey-e2e-data
+        volumeMounts:
+        - name: data
+          mountPath: /tmp/valkey-e2e-data
+      volumes:
+      - name: data
+        hostPath:
+          path: /tmp/valkey-e2e-data
+          type: DirectoryOrCreate
