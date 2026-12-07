@@ -1,0 +1,41 @@
+# Valkey E2E: kind cluster, real Kubernetes, real chart.
+# Requires a runner that already provides podman, kind, kubectl, helm, python3,
+# curl, and nested-container support (kind nodes run inside the agent); the
+# suite does not provision runners. It uses the shared `type: e2e` agent,
+# separate from the `type: exec` agents that run test-linux and publication.
+# The steps carry only the CODENAME build secret: the harness builds and loads
+# the image locally and uses its documented public image defaults.
+labels:
+  type: e2e
+
+steps:
+- name: e2e-smoke
+  image: bash
+  commands:
+  - make test-chart
+  - PROFILE=core _tests/valkey-e2e.sh
+  environment:
+    CODENAME:
+      from_secret: codename
+  when:
+    event:
+    - pull_request
+    - push
+    - tag
+    - cron
+
+- name: e2e-extended
+  image: bash
+  commands:
+  - PROFILE=extended _tests/valkey-e2e.sh
+  environment:
+    CODENAME:
+      from_secret: codename
+  when:
+    event:
+    - push
+    - tag
+    - cron
+
+depends_on:
+- test-linux

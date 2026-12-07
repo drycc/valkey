@@ -1,7 +1,7 @@
 # Valkey 组件 E2E（kind + Helm）设计
 
 日期：2026-12-07
-状态：已确认（2026-12-07）
+状态：已实现（2026-12-07）
 
 ## 1. 目的
 
@@ -137,13 +137,15 @@ Bash 负责编排；API 断言用 `kubectl exec ... init-stack valkey-cli`；HTT
 **扩展档（push/tag/cron）**：`scale → upgrade → force-failover`，每个场景先 `ensure_base_install`。
 
 5. `scale`
-   - 经代理**持久写入** key（`WAIT 2 5000`，3 副本时要求两个副本确认），再 `helm upgrade -f values.yaml --set replicas=5`；等待 5 个 Pod Ready、Sentinel quorum、1 master + 4 slave 全部 `master_link_status:up`，代理可读写。
-   - 升级回 `replicas=3`，等待 3/3、拓扑恢复，之前写入的 key 仍可读。
+   - 经代理持久写入 key（`WAIT 2 5000`，3 副本时要求两个副本确认），再直接 `kubectl scale statefulset/drycc-valkey --replicas=5`；等待 5 个 Pod Ready、Sentinel quorum、1 master + 4 slave 全部 `master_link_status:up`，代理可读写。
+   - 直接缩回 `--replicas=3`，等待 3/3、拓扑恢复，之前写入的 key 仍可读。
+   - 不通过 Helm 改 `replicas`：Chart 会因此改动 Pod 模板并同时滚动所有 Pod，当前会在没有持久化配置时触发 Sentinel 启动死锁（产品 finding，见 README）。Chart 的 `replicas` 渲染由 `make test-chart` 覆盖。
 
 6. `upgrade`
-   - 记录 `valkey-creds` 的密码；经代理持久写入 key（`WAIT 2 5000`）；用同一 values 再执行一次 `helm upgrade`。
-   - 断言密码未变、release 仍为 `deployed`（先捕获 `helm status` 再 grep，避免 `pipefail` 下的 SIGPIPE）、数据仍可读。
-   - 执行 `kubectl rollout restart statefulset/drycc-valkey`，等待逐个 Pod 滚动完成（含 master 的 preStop 受控切换），断言 3/3、拓扑健康、代理可读写、之前的数据仍可读。
+   - 记录 `valkey-creds` 的密码；用同一 values 再执行一次 `helm upgrade`。
+   - 断言密码未变、release 仍为 `deployed`（先捕获 `helm status` 再 grep，避免 `pipefail` 下的 SIGPIPE）、代理可写。
+   - 执行 `kubectl rollout restart statefulset/drycc-valkey`，等待逐个 Pod 滚动完成（含 master 的 preStop 受控切换），断言 3/3、拓扑健康、代理路由和新写入成功。
+   - **不要求升级前写入的 key 跨多次滚动存活**：观察到未改 values 的 `helm upgrade` 仍会滚动所有 Pod，且默认 Chart 没有持久化；数据持久化由 `persistence` 场景（PVC/AOF）和优雅 failover 场景覆盖。这一“无变更也滚动”的行为记录为产品 finding。
 
 7. `force-failover`
    - 记录当前 master Pod 的 `run_id`，`kubectl delete pod <master> --grace-period=0 --force`。
@@ -210,8 +212,10 @@ Bash 负责编排；API 断言用 `kubectl exec ... init-stack valkey-cli`；HTT
 - **持久化验收标准是 PVC 上的 AOF 恢复**：场景在写入后断言 `INFO persistence` 的 `aof_enabled:1` 和 `aof_current_size>0`，再验证 key 跨完整重启存活；RDB 文件可能同时存在，但启用 AOF 时 Valkey 从 AOF 恢复，因此不接受仅凭 key 存活而没有 AOF 断言的结论。
 - **持久化重启前重置生成的配置**：缩容到 0 后，持久化的 Sentinel peer 列表会让有序扩容对不存在的主机名做 DNS 解析并阻塞探针，形成启动死锁（已作为产品 finding 记录）。E2E 用 Job 只删除 `server/valkey.conf` 与 `sentinel/valkey-sentinel.conf`，保留 AOF/RDB，因此验证数据面持久化而不是把配置持久化的缺陷当成通过。
 - **优雅切换进核心档，强制切换进扩展档**：前者走生产 preStop 路径且较快；后者受 60 秒 `down-after` 约束，只放 main/tag/cron。
-- **破坏性操作前要求副本确认**：`persistence`、`scale`、`upgrade` 写入后使用 `WAIT 2 5000`；强制切换只验证恢复和新写入，不承诺异步复制下的数据零丢失。
+- **破坏性操作前要求副本确认**：`persistence`、`scale` 写入后使用 `WAIT 2 5000`；强制切换只验证恢复和新写入，不承诺异步复制下的数据零丢失。
+- **`upgrade` 不验证跨多次滚动的数据存活**：未改 values 的 Helm upgrade 仍可能滚动 Pod，默认 Chart 无持久化；该场景验证密码保持、release 状态、拓扑和代理可写，数据持久化交给 `persistence`。无变更仍滚动记录为产品 finding。
 - **强制切换用 `run_id` 而不是 Pod 名判断新主**：强制删除后同一个 ordinal 可能被重新选主，进程身份比 Pod 名可靠。
+- **`scale` 直接扩缩 StatefulSet**：Helm 改 `replicas` 会同时滚动所有 Pod 并触发 Sentinel 启动死锁（产品 finding）；直接 scale 验证数据/拓扑增长，Chart 渲染回归覆盖 `replicas` 值。
 - **发布等待 E2E**，与 Registry 一致。
 - **Chart 渲染回归独立于集群**（`make test-chart`），在 PR 上即使 E2E agent 不可用也能快速验证 Chart 形状。
 
@@ -231,6 +235,7 @@ Bash 负责编排；API 断言用 `kubectl exec ... init-stack valkey-cli`；HTT
 - **kind 单节点**：Pod 被驱逐/重建都在同一节点，无法验证跨节点反亲和；这是刻意的单节点 fixture。
 - **缩容到 0 的 preStop**：master 无副本可提升时会等 preStop 超时；持久化 values 的 20 秒 grace period 把这个代价限制在可接受范围。
 - **持久化配置的全量重启死锁**：PVC 上持久化的 Sentinel peer 列表在有序扩容时会解析尚不存在的 Pod 主机名并阻塞探针；E2E 在缩容后重置生成的配置文件，保留 AOF 数据，产品侧修复留作后续。若修复启动脚本，应重新评估这个重置步骤。
+- **Helm `replicas` 变更的滚动死锁**：改 `replicas` 会同时滚动所有 Pod，Sentinel 看到 peer 端点但无人应答时拒绝自举，探针反复重启。E2E 的 `scale` 因此直接扩缩 StatefulSet；产品侧启动加固留作后续。
 - **共享 e2e agent 容量**：构建镜像 + kind + 5 副本扩展场景比纯渲染门禁重；核心档保持 3 副本、单集群。
 
 ## 12. 交付顺序

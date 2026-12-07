@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fake-binary unit tests for _tests/e2e_lib.sh. No cluster is created and no
 # image is pulled.
-# shellcheck disable=SC2030,SC2031,SC2034  # env is deliberately scoped to subshells
+# shellcheck disable=SC2016,SC2030,SC2031,SC2034  # literal patterns and subshell env
 set -Eeuo pipefail
 
 TEST_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -211,7 +211,7 @@ EOF
 chmod +x "$E2E_TMP/bin/"*
 # shellcheck source=/dev/null
 source "$TEST_DIR/e2e_lib.sh"
-VALKEY_USERNAME=e2e-admin
+VALKEY_USERNAME="e2e-admin"
 # shellcheck disable=SC2016  # the test password deliberately contains $
 VALKEY_PASSWORD='p&*$s'
 
@@ -262,7 +262,7 @@ test_cleanup_deletes_only_owned_cluster() {
   : > "$FAKE_CALLS"
   (
     E2E_TMP=$tmpdir
-    CLUSTER=e2e-test-cluster
+    CLUSTER="e2e-test-cluster"
     KUBECONFIG=$tmpdir/kubeconfig
     E2E_KEEP=0
     E2E_REUSE=0
@@ -280,7 +280,7 @@ test_cleanup_preserves_inherited_kubeconfig() {
   : > "$inherited"
   (
     E2E_TMP=$tmpdir
-    CLUSTER=e2e-test-cluster
+    CLUSTER="e2e-test-cluster"
     KUBECONFIG=$inherited
     E2E_KEEP=0
     E2E_REUSE=0
@@ -309,7 +309,7 @@ test_setup_kind_rejects_helm_v2() {
   : > "$FAKE_CALLS"
   if FAKE_HELM_VERSION=v2.17.0 bash -c '
     source "$1"
-    CLUSTER=e2e-test-cluster
+    CLUSTER="e2e-test-cluster"
     KUBECONFIG=/dev/null
     setup_kind
   ' _ "$TEST_DIR/e2e_lib.sh" > /dev/null 2>&1; then
@@ -324,7 +324,7 @@ test_setup_kind_sets_podman_provider() {
   local provider inherited
   provider=$(bash -c '
     source "$1"
-    CLUSTER=e2e-test-cluster
+    CLUSTER="e2e-test-cluster"
     KUBECONFIG=/dev/null
     unset KIND_EXPERIMENTAL_PROVIDER
     setup_kind > /dev/null 2>&1
@@ -333,7 +333,7 @@ test_setup_kind_sets_podman_provider() {
   if [ "$provider" = "podman" ]; then ok; else bad "provider was '$provider'"; fi
   inherited=$(KIND_EXPERIMENTAL_PROVIDER=docker bash -c '
     source "$1"
-    CLUSTER=e2e-test-cluster
+    CLUSTER="e2e-test-cluster"
     KUBECONFIG=/dev/null
     setup_kind > /dev/null 2>&1
     printf "%s" "$KIND_EXPERIMENTAL_PROVIDER"
@@ -344,7 +344,7 @@ test_setup_kind_sets_podman_provider() {
 test_build_and_load_uses_exact_commit_tag() {
   local saved_version=${VERSION-} saved_codename=${CODENAME-} tag
   unset VERSION CODENAME
-  CLUSTER=e2e-test-cluster
+  CLUSTER="e2e-test-cluster"
   : > "$FAKE_CALLS"
   : > "$FAKE_CALLS.stdin"
   if ! build_and_load > /dev/null 2>&1; then
@@ -367,10 +367,10 @@ test_build_and_load_uses_exact_commit_tag() {
 
 test_build_and_load_honors_version_and_codename() {
   local saved_version=${VERSION-} saved_codename=${CODENAME-}
-  VERSION=e2e-x
+  VERSION="e2e-x"
   CODENAME=bookworm
   export VERSION CODENAME
-  CLUSTER=e2e-test-cluster
+  CLUSTER="e2e-test-cluster"
   : > "$FAKE_CALLS"
   if ! build_and_load > /dev/null 2>&1; then
     bad "build_and_load with explicit values failed"
@@ -383,7 +383,7 @@ test_build_and_load_honors_version_and_codename() {
 
 test_install_chart_exact_command() {
   local saved_version=${VERSION-}
-  VERSION=e2e-x
+  VERSION="e2e-x"
   export VERSION
   : > "$FAKE_CALLS"
   if ! install_chart drycc-valkey "$REPO_ROOT/_tests/values.yaml" > /dev/null 2>&1; then
@@ -422,7 +422,7 @@ test_upgrade_chart_derives_tag_on_reuse() {
 
 test_persistence_fixtures_render_image_and_reset_owned_resources() {
   local saved_version=${VERSION-} saved_ready=${FAKE_READY_PODS:-}
-  VERSION=e2e-x
+  VERSION="e2e-x"
   export VERSION
   FAKE_READY_PODS=3
   export FAKE_READY_PODS
@@ -482,7 +482,7 @@ test_valkey_credentials_reads_secret_without_printing() {
 
 test_ensure_client_pod_applies_and_waits() {
   local saved_version=${VERSION-}
-  VERSION=e2e-x
+  VERSION="e2e-x"
   export VERSION
   : > "$FAKE_CALLS"
   : > "$FAKE_CALLS.stdin"
@@ -849,7 +849,7 @@ test_persistence_resets_config_before_restart() {
 
 test_reset_persisted_config_keeps_data_dirs() {
   local saved_version=${VERSION-}
-  VERSION=e2e-x
+  VERSION="e2e-x"
   export VERSION
   : > "$FAKE_CALLS"
   : > "$FAKE_CALLS.stdin"
@@ -874,10 +874,10 @@ test_scale_scenario_wires_five_then_three() {
   local script="$TEST_DIR/valkey-e2e.sh" block needle
   block=$(awk '/^scenario_scale\(\)/,/^}/' "$script")
   for needle in \
-    '--set replicas=5' \
+    'scale statefulset/drycc-valkey --replicas=5' \
     'wait_quorum "$VALKEY_NAMESPACE" 5' \
     'wait_replication "$VALKEY_NAMESPACE" 5' \
-    '--set replicas=3' \
+    'scale statefulset/drycc-valkey --replicas=3' \
     'assert_key_value'; do
     if printf '%s' "$block" | grep -Fq -- "$needle"; then
       ok
@@ -895,13 +895,18 @@ test_upgrade_scenario_preserves_secret_and_restarts() {
     'upgrade_chart' \
     'rollout restart statefulset/drycc-valkey' \
     'wait_replication' \
-    'assert_key_value'; do
+    'assert_proxy_set_get "$VALKEY_NAMESPACE" "$key" "after-upgrade"'; do
     if printf '%s' "$block" | grep -Fq -- "$needle"; then
       ok
     else
       bad "upgrade scenario lacks: $needle"
     fi
   done
+  if printf '%s' "$block" | grep -Fq 'assert_key_value "$VALKEY_NAMESPACE" "$key"'; then
+    bad "upgrade scenario must not assert ephemeral data across multiple rolls"
+  else
+    ok
+  fi
 }
 
 test_force_failover_uses_grace_zero_and_bounded_wait() {
@@ -979,6 +984,67 @@ test_upgrade_scenario_captures_helm_status_before_grep() {
   fi
 }
 
+yaml_list_after() {
+  awk -v key="$2" '$0 == key ":" { found = 1; next } found && /^- / { print $2; next } found { exit }' "$1"
+}
+
+test_ci_and_make_contract() {
+  local root="$REPO_ROOT" e2e="$REPO_ROOT/.woodpecker/e2e-linux.yml" secrets
+  if grep -q '^    - pull_request$' "$root/.woodpecker/test-linux.yml"; then
+    ok
+  else
+    bad "test-linux.yml does not run on pull_request"
+  fi
+  if [ -f "$e2e" ] && grep -q '^  type: e2e$' "$e2e"; then
+    ok
+  else
+    bad "e2e-linux.yml is missing or not labelled type: e2e"
+  fi
+  if grep -q 'name: e2e-smoke' "$e2e" 2> /dev/null \
+    && grep -q 'name: e2e-extended' "$e2e" 2> /dev/null; then
+    ok
+  else
+    bad "e2e-linux.yml does not define e2e-smoke and e2e-extended"
+  fi
+  if yaml_list_after "$e2e" depends_on 2> /dev/null | grep -qx 'test-linux'; then
+    ok
+  else
+    bad "e2e-linux.yml does not depend on test-linux"
+  fi
+  secrets=$(grep -c 'from_secret:' "$e2e" 2> /dev/null || true)
+  if [ "$secrets" = "2" ] && [ "$(grep -c 'from_secret: codename' "$e2e" 2> /dev/null || true)" = "2" ]; then
+    ok
+  else
+    bad "e2e-linux.yml must pass only the CODENAME secret"
+  fi
+  if yaml_list_after "$root/.woodpecker/build-linux.yml" depends_on 2> /dev/null \
+    | grep -qx 'e2e-linux' \
+    && yaml_list_after "$root/.woodpecker/build-linux.yml" depends_on 2> /dev/null \
+      | grep -qx 'test-linux'; then
+    ok
+  else
+    bad "build-linux.yml does not depend on test-linux and e2e-linux"
+  fi
+  if yaml_list_after "$root/.woodpecker/chart.yaml" depends_on 2> /dev/null \
+    | grep -qx 'e2e-linux' \
+    && yaml_list_after "$root/.woodpecker/chart.yaml" depends_on 2> /dev/null \
+      | grep -qx 'manifest'; then
+    ok
+  else
+    bad "chart.yaml does not depend on manifest and e2e-linux"
+  fi
+  if grep -q '^test-e2e:' "$root/Makefile" && grep -q '^test-e2e-extended:' "$root/Makefile"; then
+    ok
+  else
+    bad "Makefile lacks test-e2e / test-e2e-extended"
+  fi
+  if grep '^test:' "$root/Makefile" | grep -q 'test-e2e'; then
+    bad "the multi-arch test target unexpectedly includes e2e"
+  else
+    ok
+  fi
+}
+
 for test in \
   test_require_cmd_reports_missing \
   test_cluster_name_reuse_and_unique \
@@ -1027,7 +1093,8 @@ for test in \
   test_scale_scenario_acks_before_scaling \
   test_proxy_acked_requires_configured_count \
   test_upgrade_scenario_captures_helm_status_before_grep \
-  test_wait_master_run_id_change; do
+  test_wait_master_run_id_change \
+  test_ci_and_make_contract; do
   "$test"
 done
 

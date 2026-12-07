@@ -40,3 +40,11 @@ test-style:
 
 test-chart:
 	./_tests/test_chart.sh
+
+test-e2e:
+	PROFILE=core ./_tests/valkey-e2e.sh
+
+test-e2e-extended:
+	PROFILE=extended ./_tests/valkey-e2e.sh
+
+.PHONY: test-chart test-e2e test-e2e-extended

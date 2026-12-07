@@ -10,16 +10,40 @@ holds the shared helpers (`log`, `warn`, `fail`, `require_cmd`, `wait_for`,
 `apply_persistence_fixtures`, `wait_statefulset_ready`, `ensure_client_pod`,
 `valkey_credentials`, `client_valkey_cli`, `pod_valkey_cli`, `sentinel_master`,
 `sentinel_quorum`, `server_role`, `server_run_id`, `proxy_run_id`,
-`master_pod`, `assert_proxy_ping`, `assert_proxy_set_get`, `assert_key_value`,
-`wait_quorum`, `wait_replication`, `assert_proxy_routes_master`,
-`wait_master_change`, `assert_aof_enabled`, `port_forward_metrics`,
-`assert_metrics_up`).
+`master_pod`, `assert_proxy_ping`, `assert_proxy_set_get`,
+`assert_proxy_set_get_acked`, `assert_key_value`, `wait_quorum`,
+`wait_replication`, `assert_proxy_routes_master`, `wait_master_change`,
+`wait_master_run_id_change`, `assert_aof_enabled`, `wait_pvc_bound`,
+`no_statefulset_pods`, `pv_absent`, `reset_persisted_config`,
+`port_forward_metrics`, `assert_metrics_up`).
 It builds the current commit's image, loads it into a disposable kind cluster,
 installs the real Helm chart and asserts Kubernetes, Sentinel, HAProxy, PVC and
 authentication behavior.
 
-The suite is not implemented yet beyond the lifecycle library; see
-`docs/superpowers/plans/2026-12-07-valkey-e2e.md` for the scenario plan.
+### Running
+
+```bash
+make test-e2e             # PROFILE=core
+make test-e2e-extended    # PROFILE=extended
+_tests/valkey-e2e.sh --list
+_tests/valkey-e2e.sh --only install
+PROFILE=extended _tests/valkey-e2e.sh --only force-failover
+```
+
+A fresh run creates its own `drycc-valkey-e2e-<pid>-<epoch>` cluster and
+deletes only that cluster on exit. `E2E_REUSE=1` uses the fixed
+`drycc-valkey-e2e-dev` cluster and keeps it. `E2E_KEEP=1` keeps the cluster and
+the diagnostics under the run's temporary directory even on failure. The
+persistence scenario owns `drycc-valkey-persistence`; it deletes and recreates
+that namespace and the three `valkey-e2e-data-*` PVs on every run.
+
+### CI
+
+`.woodpecker/e2e-linux.yml` runs on the shared `type: e2e` agent:
+`e2e-smoke` (`make test-chart` + core) on `pull_request`, `push`, `tag`, and
+`cron`; `e2e-extended` on `push`, `tag`, and `cron`. `build-linux` and
+`chart.yaml` publish only after `e2e-linux` succeeds. The agent must provide
+podman, kind, kubectl, helm, python3, curl, and nested-container support.
 
 ### Prerequisites
 
@@ -59,13 +83,19 @@ key is recovered through the proxy and on pod 0's AOF.
 
 Extended scenarios (each starts with the base install):
 
-- `scale`: durably write a key (two replica acknowledgements), scale to 5,
-  assert 5 Ready pods, quorum and replication, then scale back to 3 and assert
-  the key reads.
-- `upgrade`: record the `valkey-creds` password, durably write a key, run an
-  idempotent `helm upgrade`, assert the password is unchanged and the release
-  is deployed, then `kubectl rollout restart` the StatefulSet and assert
-  quorum, replication, proxy routing and the key after the rolling restart.
+- `scale`: durably write a key (two replica acknowledgements), scale the
+  StatefulSet directly to 5 (`kubectl scale`), assert 5 Ready pods, quorum and
+  replication, then scale back to 3 and assert the key reads. The chart's
+  `replicas` rendering is covered by `make test-chart`; a Helm-driven replica
+  change currently exposes the startup deadlock below.
+- `upgrade`: record the `valkey-creds` password, run an idempotent
+  `helm upgrade`, assert the password is unchanged and the release is deployed,
+  assert the proxy is writable, then `kubectl rollout restart` the StatefulSet
+  and assert quorum, replication, proxy routing and new writes. It does not
+  assert that pre-upgrade data survives: an unchanged-values upgrade currently
+  still rolls the pods (observed in the full extended run), and the default
+  chart has no persistence; AOF/PVC durability is covered by the persistence
+  scenario.
 - `force-failover`: record the master's `run_id`, force-delete the master pod
   (`--grace-period=0 --force`), wait for a master process with a different
   `run_id` (the same ordinal can be re-elected), then assert readiness,
@@ -84,6 +114,23 @@ Extended scenarios (each starts with the base install):
   files before scaling back so it can still prove AOF/PVC durability. This is
   a product-side startup limitation, not a test artifact; it is not fixed in
   this delivery.
+- **A Helm replica change can deadlock Sentinel startup.** The chart injects
+  `DRYCC_VALKEY_REPLICAS` into every proxy, so `helm upgrade --set replicas=N`
+  changes the pod template and rolls all pods. With no persisted Sentinel
+  config, a restarted Sentinel that sees peer Service endpoints but no
+  answering peer refuses to create an independent monitor
+  (`Cannot confirm the master through an established Sentinel`); its liveness
+  probe then restarts it in a loop and the StatefulSet stalls. The `scale`
+  scenario therefore scales the StatefulSet directly and leaves Helm-driven
+  replica changes to the chart render test. Product-side startup hardening is
+  a follow-up.
+- **An unchanged-values upgrade can still roll every pod.** In the full
+  extended run, `helm upgrade` with the same values reported a new StatefulSet
+  revision and rolled all three pods. With the chart's default ephemeral
+  storage, writes are not guaranteed across that roll; the upgrade scenario
+  asserts the service is writable after the upgrade and after an explicit
+  rollout restart. PVC/AOF durability is covered by the persistence scenario.
+  Whether the reconciliation should be a no-op is a product follow-up.
 
 ### Verification evidence
 
@@ -99,9 +146,14 @@ Extended scenarios (each starts with the base install):
   config reset and scale-up.
 - `E2E_ONLY=scale`: `PASS scale`; 5/5 then 3/3 with quorum and replication.
 - `E2E_ONLY=upgrade`: `PASS upgrade`; password unchanged after an idempotent
-  upgrade, and the key survives the rolling restart.
+  upgrade and the proxy remained writable after the upgrade and rolling
+  restart.
 - `E2E_ONLY=force-failover`: `PASS force-failover`; a new master process was
   elected and the proxy accepted new writes.
+- `make test-e2e` on a fresh disposable cluster: 4/4 core scenarios `PASS`.
+- `make test-e2e-extended` on a fresh disposable cluster: 7/7 scenarios
+  `PASS` (`install`, `auth`, `failover`, `persistence`, `scale`, `upgrade`,
+  `force-failover`). Each run deleted only the cluster it created.
 
 ### Harness unit tests
 

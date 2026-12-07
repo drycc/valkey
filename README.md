@@ -19,6 +19,19 @@ The above are the default configurations for each component.
 ## Description
 A Container image for running standalone (not clustered) Valkey on a Kubernetes cluster.
 
+## Testing
+
+The component E2E suite builds the current image, installs the real chart in a
+disposable kind cluster, and verifies authentication, Sentinel/HAProxy
+failover, AOF/PVC persistence, scaling, upgrades and forced failover. See
+`_tests/README.md` for prerequisites, profiles and failure artifacts.
+
+```bash
+make test-chart          # rendered chart regression (Helm + Python only)
+make test-e2e            # core kind suite
+make test-e2e-extended   # core + scale/upgrade/forced failover
+```
+
 ## Proxy and high availability
 
 Each Valkey pod includes an HAProxy 3.4.0 sidecar. Clients that do not support
