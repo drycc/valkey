@@ -96,12 +96,21 @@ redact() {
 VALKEY_NAMESPACE=${VALKEY_NAMESPACE:-drycc-valkey}
 VALKEY_PERSISTENCE_NAMESPACE=drycc-valkey-persistence
 VALKEY_RELEASE=valkey
-VALKEY_IMAGE_REPO=registry.drycc.cc/drycc/valkey
 VALKEY_CLIENT_POD=drycc-valkey-e2e-client
 METRICS_LOCAL_PORT=19121
 METRICS_PORT_FORWARD_PID=
 VALKEY_USERNAME=${VALKEY_USERNAME:-}
 VALKEY_PASSWORD=${VALKEY_PASSWORD:-}
+
+# Woodpecker injects DEV_REGISTRY; use it for both the built image tag and the
+# chart's imageRegistry so preloaded images always match the rendered pod.
+valkey_registry() {
+  printf '%s' "${DEV_REGISTRY:-registry.drycc.cc}"
+}
+
+valkey_image_repo() {
+  printf '%s/drycc/valkey' "$(valkey_registry)"
+}
 # Set to 1 only when this invocation created the cluster, so cleanup never
 # deletes a pre-existing cluster supplied through CLUSTER=.
 CLUSTER_OWNED=${CLUSTER_OWNED:-0}
@@ -256,21 +265,25 @@ assert_preloaded_images() {
 # traceable to the commit) and is exported for the chart's --set imageTag.
 build_and_load() {
   require_cmd make git
+  local registry image
+  registry=$(valkey_registry)
+  image=$(valkey_image_repo)
   VERSION=${VERSION:-e2e-$(git -C "$REPO_ROOT" rev-parse --short HEAD)-$(date +%s)}
   export VERSION
-  log "build valkey image $VALKEY_IMAGE_REPO:$VERSION"
+  log "build valkey image $image:$VERSION (registry $registry)"
   make -C "$REPO_ROOT" podman-build \
-    DRYCC_REGISTRY=registry.drycc.cc VERSION="$VERSION" CODENAME="${CODENAME:-trixie}"
-  kind_load_image "$VALKEY_IMAGE_REPO:$VERSION" \
-    || fail "could not preload $VALKEY_IMAGE_REPO:$VERSION into kind"
-  assert_preloaded_images "$VALKEY_IMAGE_REPO:$VERSION"
+    DRYCC_REGISTRY="$registry" VERSION="$VERSION" CODENAME="${CODENAME:-trixie}"
+  kind_load_image "$image:$VERSION" \
+    || fail "could not preload $image:$VERSION into kind"
+  assert_preloaded_images "$image:$VERSION"
 }
 
 # ensure_image: reuse an already-loaded tag when possible (a reused cluster or
 # a previous scenario), otherwise build the current commit.
 ensure_image() {
-  local image
-  if [ -n "${VERSION:-}" ] && image_present_in_cluster "$VALKEY_IMAGE_REPO:$VERSION"; then
+  local image repo
+  repo=$(valkey_image_repo)
+  if [ -n "${VERSION:-}" ] && image_present_in_cluster "$repo:$VERSION"; then
     export VERSION
     return 0
   fi
@@ -282,7 +295,7 @@ ensure_image() {
       export VERSION
     fi
   fi
-  if [ -n "${VERSION:-}" ] && image_present_in_cluster "$VALKEY_IMAGE_REPO:$VERSION"; then
+  if [ -n "${VERSION:-}" ] && image_present_in_cluster "$repo:$VERSION"; then
     return 0
   fi
   build_and_load
@@ -294,12 +307,15 @@ install_chart() {
   local ns=$1 values=$2
   shift 2
   local tag=${VERSION:?VERSION is not set; build_and_load or ensure_image must run first}
+  local registry
+  registry=$(valkey_registry)
   log "helm dependency build charts/valkey (common from oci://registry.drycc.cc)"
   helm dependency build "$REPO_ROOT/charts/valkey"
-  log "install valkey chart into $ns with imageTag=$tag"
+  log "install valkey chart into $ns with imageTag=$tag (registry $registry)"
   helm upgrade --install "$VALKEY_RELEASE" "$REPO_ROOT/charts/valkey" \
     -n "$ns" --create-namespace \
     -f "$values" \
+    --set imageRegistry="$registry" \
     --set imageTag="$tag" \
     --set imagePullPolicy=IfNotPresent \
     "$@"
@@ -319,12 +335,15 @@ upgrade_chart() {
     tag=${image##*:}
   fi
   [ -n "$tag" ] || fail "could not determine an imageTag for the chart upgrade"
+  local registry
+  registry=$(valkey_registry)
   log "helm dependency build charts/valkey (common from oci://registry.drycc.cc)"
   helm dependency build "$REPO_ROOT/charts/valkey"
-  log "helm upgrade valkey with $(basename "$values") (imageTag=$tag)"
+  log "helm upgrade valkey with $(basename "$values") (imageTag=$tag, registry $registry)"
   helm upgrade "$VALKEY_RELEASE" "$REPO_ROOT/charts/valkey" \
     -n "$ns" \
     -f "$values" \
+    --set imageRegistry="$registry" \
     --set imageTag="$tag" \
     --set imagePullPolicy=IfNotPresent \
     "$@"
@@ -348,7 +367,7 @@ ensure_base_install() {
 apply_persistence_fixtures() {
   local rendered="$E2E_TMP/persistent-volumes.yaml"
   local tag=${VERSION:?VERSION is not set; ensure_image must run first}
-  sed "s|__VALKEY_IMAGE__|$VALKEY_IMAGE_REPO:$tag|g" \
+  sed "s|__VALKEY_IMAGE__|$(valkey_image_repo):$tag|g" \
     "$REPO_ROOT/_tests/persistent-volumes.yaml" > "$rendered"
   kube apply -n "$VALKEY_PERSISTENCE_NAMESPACE" -f "$rendered"
   kubectl -n "$VALKEY_PERSISTENCE_NAMESPACE" wait \
@@ -412,7 +431,7 @@ spec:
       restartPolicy: Never
       containers:
       - name: reset
-        image: $VALKEY_IMAGE_REPO:$tag
+        image: $(valkey_image_repo):$tag
         imagePullPolicy: IfNotPresent
         command:
         - bash
@@ -506,7 +525,7 @@ spec:
   restartPolicy: Never
   containers:
   - name: client
-    image: $VALKEY_IMAGE_REPO:$VERSION
+    image: $(valkey_image_repo):$VERSION
     imagePullPolicy: IfNotPresent
     command: ["sleep", "infinity"]
 EOF

@@ -41,9 +41,12 @@ that namespace and the three `valkey-e2e-data-*` PVs on every run.
 
 `.woodpecker/e2e-linux.yml` runs on the shared `type: e2e` agent:
 `e2e-smoke` (`make test-chart` + core) on `pull_request`, `push`, `tag`, and
-`cron`; `e2e-extended` on `push`, `tag`, and `cron`. `build-linux` and
-`chart.yaml` publish only after `e2e-linux` succeeds. The agent must provide
-podman, kind, kubectl, helm, python3, curl, and nested-container support.
+`cron`; `e2e-extended` on `push`, `tag`, and `cron`. Both steps receive the
+Woodpecker-injected `CODENAME` and `DEV_REGISTRY` secrets: `CODENAME` selects
+the base image and `DEV_REGISTRY` is used for the built image tag and the
+chart's `imageRegistry`. `build-linux` and `chart.yaml` publish only after
+`e2e-linux` succeeds. The agent must provide podman, kind, kubectl, helm,
+python3, curl, and nested-container support.
 
 ### Prerequisites
 
@@ -51,6 +54,8 @@ podman, kind, kubectl, helm, python3, curl, and nested-container support.
 - `kind` runs on podman (`KIND_EXPERIMENTAL_PROVIDER=podman`) and rootless
   podman needs cgroup v2 with user delegation.
 - `make podman-build` can pull `registry.drycc.cc/drycc/base:${CODENAME}`.
+- `DEV_REGISTRY` and `CODENAME` may be injected by Woodpecker; the harness
+  uses them for the built image tag and the chart's `imageRegistry`.
 - `helm dependency build` can pull the `common` chart from
   `oci://registry.drycc.cc/drycc/charts`.
 
@@ -158,6 +163,9 @@ Extended scenarios (each starts with the base install):
   failover, bounded polling): `bash _tests/test_e2e_lib.sh` 151 passed,
   `make test-e2e` 4/4 on a fresh cluster, and `scale`, `upgrade`,
   `force-failover` each `PASS` on the reused dev cluster.
+- `CODENAME`/`DEV_REGISTRY` self-check: `E2E_REUSE=1
+  DEV_REGISTRY=registry.drycc.cc CODENAME=trixie E2E_ONLY=install` → `PASS
+  install` with the chart using the injected registry.
 
 ### Harness unit tests
 
@@ -178,4 +186,7 @@ image is pulled.
 - `VERSION` — image tag built and installed (default:
   `e2e-<git short sha>-<epoch>`).
 - `CODENAME` — base image codename for `make podman-build` (default:
-  `trixie`).
+  `trixie`; Woodpecker injects the CI value).
+- `DEV_REGISTRY` — image registry used for the built tag and the chart's
+  `imageRegistry` (default: `registry.drycc.cc`; Woodpecker injects the CI
+  value). It is not restricted to a fixed value.

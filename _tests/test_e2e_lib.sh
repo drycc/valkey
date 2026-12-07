@@ -179,7 +179,7 @@ case "${1:-}" in
       if [ -n "${FAKE_CRICTL_IMAGES:-}" ]; then
         printf '%s\n' "$FAKE_CRICTL_IMAGES"
       elif [ -n "${VERSION:-}" ]; then
-        printf 'registry.drycc.cc/drycc/valkey %s abc123\n' "$VERSION"
+        printf '%s %s abc123\n' "${FAKE_IMAGE_REPO:-registry.drycc.cc/drycc/valkey}" "$VERSION"
       fi
     fi
     ;;
@@ -472,10 +472,45 @@ test_install_chart_exact_command() {
     bad "install_chart failed"
   else
     assert_called "helm dependency build $REPO_ROOT/charts/valkey"
-    assert_called "helm upgrade --install valkey $REPO_ROOT/charts/valkey -n drycc-valkey --create-namespace -f $REPO_ROOT/_tests/values.yaml --set imageTag=e2e-x --set imagePullPolicy=IfNotPresent"
+    assert_called "helm upgrade --install valkey $REPO_ROOT/charts/valkey -n drycc-valkey --create-namespace -f $REPO_ROOT/_tests/values.yaml --set imageRegistry=registry.drycc.cc --set imageTag=e2e-x --set imagePullPolicy=IfNotPresent"
     refute_called "storage"
   fi
   if [ -n "$saved_version" ]; then export VERSION=$saved_version; else unset VERSION; fi
+}
+
+test_build_and_load_honors_dev_registry() {
+  local saved_version=${VERSION-} saved_dev=${DEV_REGISTRY-} tag
+  unset VERSION
+  export DEV_REGISTRY=registry.example.test
+  export FAKE_IMAGE_REPO=registry.example.test/drycc/valkey
+  CLUSTER="e2e-test-cluster"
+  : > "$FAKE_CALLS"
+  if ! build_and_load > /dev/null 2>&1; then
+    bad "build_and_load failed with DEV_REGISTRY"
+  else
+    tag=${VERSION:-}
+    assert_called "make -C $REPO_ROOT podman-build DRYCC_REGISTRY=registry.example.test VERSION=$tag CODENAME=trixie"
+    assert_called "podman save --format docker-archive -o $E2E_TMP/registry.example.test_drycc_valkey_$tag.tar"
+    assert_called "podman exec $CLUSTER-control-plane crictl images"
+  fi
+  if [ -n "$saved_version" ]; then export VERSION=$saved_version; else unset VERSION; fi
+  if [ -n "$saved_dev" ]; then export DEV_REGISTRY=$saved_dev; else unset DEV_REGISTRY; fi
+  unset FAKE_IMAGE_REPO
+}
+
+test_install_chart_honors_dev_registry() {
+  local saved_version=${VERSION-} saved_dev=${DEV_REGISTRY-}
+  VERSION="e2e-x"
+  export VERSION
+  export DEV_REGISTRY=registry.example.test
+  : > "$FAKE_CALLS"
+  if ! install_chart drycc-valkey "$REPO_ROOT/_tests/values.yaml" > /dev/null 2>&1; then
+    bad "install_chart failed with DEV_REGISTRY"
+  else
+    assert_called "helm upgrade --install valkey $REPO_ROOT/charts/valkey -n drycc-valkey --create-namespace -f $REPO_ROOT/_tests/values.yaml --set imageRegistry=registry.example.test --set imageTag=e2e-x --set imagePullPolicy=IfNotPresent"
+  fi
+  if [ -n "$saved_version" ]; then export VERSION=$saved_version; else unset VERSION; fi
+  if [ -n "$saved_dev" ]; then export DEV_REGISTRY=$saved_dev; else unset DEV_REGISTRY; fi
 }
 
 test_install_chart_requires_version() {
@@ -497,7 +532,7 @@ test_upgrade_chart_derives_tag_on_reuse() {
   if ! upgrade_chart drycc-valkey "$REPO_ROOT/_tests/values.yaml" > /dev/null 2>&1; then
     bad "upgrade_chart failed"
   else
-    assert_called "helm upgrade valkey $REPO_ROOT/charts/valkey -n drycc-valkey -f $REPO_ROOT/_tests/values.yaml --set imageTag=e2e-live --set imagePullPolicy=IfNotPresent"
+    assert_called "helm upgrade valkey $REPO_ROOT/charts/valkey -n drycc-valkey -f $REPO_ROOT/_tests/values.yaml --set imageRegistry=registry.drycc.cc --set imageTag=e2e-live --set imagePullPolicy=IfNotPresent"
   fi
   if [ -n "$saved_version" ]; then export VERSION=$saved_version; fi
 }
@@ -521,7 +556,7 @@ test_persistence_fixtures_render_image_and_reset_owned_resources() {
     assert_order "kubectl apply -n drycc-valkey-persistence -f $E2E_TMP/persistent-volumes.yaml" \
       "kubectl -n drycc-valkey-persistence wait --for=condition=complete job/valkey-e2e-prepare-data --timeout=300s"
     assert_order "kubectl -n drycc-valkey-persistence wait --for=condition=complete job/valkey-e2e-prepare-data --timeout=300s" \
-      "helm upgrade --install valkey $REPO_ROOT/charts/valkey -n drycc-valkey-persistence --create-namespace -f $REPO_ROOT/_tests/values-persistence.yaml --set imageTag=e2e-x --set imagePullPolicy=IfNotPresent"
+      "helm upgrade --install valkey $REPO_ROOT/charts/valkey -n drycc-valkey-persistence --create-namespace -f $REPO_ROOT/_tests/values-persistence.yaml --set imageRegistry=registry.drycc.cc --set imageTag=e2e-x --set imagePullPolicy=IfNotPresent"
     refute_called "helm uninstall valkey -n drycc-valkey-persistence"
     refute_called "delete pvc"
     if grep -Fq "image: registry.drycc.cc/drycc/valkey:e2e-x" "$E2E_TMP/persistent-volumes.yaml"; then
@@ -1096,10 +1131,12 @@ test_ci_and_make_contract() {
     bad "e2e-linux.yml does not depend on test-linux"
   fi
   secrets=$(grep -c 'from_secret:' "$e2e" 2> /dev/null || true)
-  if [ "$secrets" = "2" ] && [ "$(grep -c 'from_secret: codename' "$e2e" 2> /dev/null || true)" = "2" ]; then
+  if [ "$secrets" = "4" ] \
+    && [ "$(grep -c 'from_secret: codename' "$e2e" 2> /dev/null || true)" = "2" ] \
+    && [ "$(grep -c 'from_secret: dev_registry' "$e2e" 2> /dev/null || true)" = "2" ]; then
     ok
   else
-    bad "e2e-linux.yml must pass only the CODENAME secret"
+    bad "e2e-linux.yml must pass CODENAME and DEV_REGISTRY to both steps"
   fi
   if yaml_list_after "$root/.woodpecker/build-linux.yml" depends_on 2> /dev/null \
     | grep -qx 'e2e-linux' \
@@ -1139,7 +1176,9 @@ for test in \
   test_setup_kind_sets_podman_provider \
   test_build_and_load_uses_exact_commit_tag \
   test_build_and_load_honors_version_and_codename \
+  test_build_and_load_honors_dev_registry \
   test_install_chart_exact_command \
+  test_install_chart_honors_dev_registry \
   test_install_chart_requires_version \
   test_upgrade_chart_derives_tag_on_reuse \
   test_persistence_fixtures_render_image_and_reset_owned_resources \
