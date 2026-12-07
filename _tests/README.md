@@ -4,7 +4,11 @@
 
 `_tests/valkey-e2e.sh` is the component E2E orchestrator; `_tests/e2e_lib.sh`
 holds the shared helpers (`log`, `warn`, `fail`, `require_cmd`, `wait_for`,
-`redact`, `e2e_cluster_name`, `setup_kind`, `cleanup`, `dump_diagnostics`).
+`redact`, `e2e_cluster_name`, `setup_kind`, `cleanup`, `dump_diagnostics`,
+`kind_load_image`, `build_and_load`, `ensure_image`, `install_chart`,
+`upgrade_chart`, `ensure_base_install`, `ensure_persistence_install`,
+`apply_persistence_fixtures`, `wait_statefulset_ready`, `ensure_client_pod`,
+`valkey_credentials`).
 It builds the current commit's image, loads it into a disposable kind cluster,
 installs the real Helm chart and asserts Kubernetes, Sentinel, HAProxy, PVC and
 authentication behavior.
