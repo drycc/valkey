@@ -47,10 +47,87 @@ case "${MOCK_SCENARIO:-fail}" in
     fi
     printf 'drycc-valkey-0.drycc-valkey\n6379\n'
     ;;
+  initial_after_service_failure)
+    if [[ " $* " == *' -h drycc-valkey-0.drycc-valkey '* || " $* " == *' -h 10.0.0.10 '* ]]; then
+      printf 'drycc-valkey-0.drycc-valkey\n6379\n'
+    else
+      exit 1
+    fi
+    ;;
+  configured_service_only)
+    if [[ " $* " == *' -h drycc-valkey '* ]]; then
+      printf 'drycc-valkey-2.drycc-valkey\n6379\n'
+    else
+      exit 1
+    fi
+    ;;
+  replacement_after_failover)
+    if [[ " $* " == *' -h drycc-valkey-0.drycc-valkey '* || " $* " == *' -h 10.0.0.10 '* ]]; then
+      exit 1
+    elif [[ " $* " == *' -h drycc-valkey-1.drycc-valkey '* || " $* " == *' -h drycc-valkey-2.drycc-valkey '* || " $* " == *' -h 10.0.0.11 '* || " $* " == *' -h 10.0.0.12 '* ]]; then
+      printf 'drycc-valkey-1.drycc-valkey\n6379\n'
+    else
+      exit 1
+    fi
+    ;;
+  replacement_after_retry)
+    if (( count < 8 )); then
+      exit 1
+    fi
+    if [[ " $* " == *' -h 10.0.0.11 '* ]]; then
+      printf 'drycc-valkey-1.drycc-valkey\n6379\n'
+    else
+      exit 1
+    fi
+    ;;
   *)
     exit 1
     ;;
 esac
+EOF
+
+cat >"$mock_dir/bin/getent" <<'EOF'
+#!/usr/bin/env bash
+[[ ${1:-} == ahosts ]] || exec /usr/bin/getent "$@"
+shift
+host="$1"
+addresses=()
+case "${MOCK_SCENARIO:-fail}" in
+  replacement_after_failover)
+    case "$host" in
+      drycc-valkey) addresses=(10.0.0.10 10.0.0.11 10.0.0.12) ;;
+      drycc-valkey-0.drycc-valkey) addresses=(10.0.0.10) ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  replacement_after_retry)
+    case "$host" in
+      drycc-valkey) addresses=(10.0.0.10 10.0.0.11) ;;
+      drycc-valkey-0.drycc-valkey) addresses=(10.0.0.10) ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  initial_zero_unavailable | initial_after_service_failure | other)
+    case "$host" in
+      drycc-valkey) addresses=(10.0.0.10 10.0.0.11) ;;
+      drycc-valkey-0.drycc-valkey) addresses=(10.0.0.10) ;;
+      drycc-valkey-1.drycc-valkey) addresses=(10.0.0.11) ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  fail)
+    case "$host" in
+      drycc-valkey | drycc-valkey-0.drycc-valkey) addresses=(10.0.0.10) ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  *)
+    exec /usr/bin/getent ahosts "$host"
+    ;;
+esac
+for address in "${addresses[@]}"; do
+  printf '%s STREAM %s\n' "$address" "$host"
+done
 EOF
 
 cat >"$mock_dir/bin/valkey-server" <<'EOF'
@@ -158,6 +235,33 @@ case_bootstrap_self_master_has_no_replicaof() {
   assert_config_not_contains '^replicaof[[:space:]]'
 }
 
+case_server_first_boot_uses_initial_sentinel() {
+  reset_case initial_after_service_failure
+  valkey-start server drycc-valkey-1.drycc-valkey || return 1
+  assert_config_contains 'replicaof drycc-valkey-0.drycc-valkey 6379'
+}
+
+case_initial_ordinal_zero_server_bootstraps_without_sentinel() {
+  reset_case fail
+  valkey-start server drycc-valkey-0.drycc-valkey || return 1
+  assert_config_not_contains '^replicaof[[:space:]]'
+}
+
+case_former_master_restart_uses_sentinel_service() {
+  reset_case configured_service_only
+  seed_server_config
+  valkey-start server drycc-valkey-1.drycc-valkey || return 1
+  assert_config_contains 'replicaof drycc-valkey-2.drycc-valkey 6379'
+}
+
+case_configless_ordinal_zero_server_recovers_failover_topology() {
+  # With persistence disabled, a replacement has no local valkey.conf. Its own
+  # Sentinel is down, while both surviving Sentinels know the promoted primary.
+  reset_case replacement_after_failover
+  valkey-start server drycc-valkey-0.drycc-valkey || return 1
+  assert_config_contains 'replicaof drycc-valkey-1.drycc-valkey 6379'
+}
+
 case_sentinel_restart_keeps_old_monitor() {
   reset_case fail
   seed_sentinel_config drycc-valkey-0.drycc-valkey
@@ -165,11 +269,43 @@ case_sentinel_restart_keeps_old_monitor() {
   assert_config_contains 'sentinel monitor drycc drycc-valkey-0.drycc-valkey 6379 2'
 }
 
-case_sentinel_bootstrap_monitors_itself() {
+case_initial_sentinel_bootstrap_monitors_itself() {
   reset_case fail
   seed_sentinel_config
+  valkey-start sentinel drycc-valkey-0.drycc-valkey || return 1
+  assert_config_contains 'sentinel monitor drycc drycc-valkey-0.drycc-valkey 6379 2'
+}
+
+case_sentinel_first_boot_uses_initial_sentinel() {
+  reset_case initial_after_service_failure
+  seed_sentinel_config
   valkey-start sentinel drycc-valkey-1.drycc-valkey || return 1
+  assert_config_contains 'sentinel monitor drycc drycc-valkey-0.drycc-valkey 6379 2'
+}
+
+case_configless_ordinal_zero_sentinel_recovers_failover_topology() {
+  reset_case replacement_after_failover
+  valkey-start sentinel drycc-valkey-0.drycc-valkey || return 1
   assert_config_contains 'sentinel monitor drycc drycc-valkey-1.drycc-valkey 6379 2'
+}
+
+case_configless_sentinel_waits_for_surviving_peer() {
+  reset_case replacement_after_retry
+  valkey-start sentinel drycc-valkey-0.drycc-valkey || return 1
+  assert_config_contains 'sentinel monitor drycc drycc-valkey-1.drycc-valkey 6379 2' || return 1
+  [[ $(cat "$MOCK_STATE_DIR/cli-count") -ge 8 ]]
+}
+
+case_configless_nonzero_sentinel_refuses_self_monitor_without_peers() {
+  reset_case initial_zero_unavailable
+  if valkey-start sentinel drycc-valkey-1.drycc-valkey; then
+    echo 'non-zero Sentinel started with a self-monitor while ordinal zero was unavailable' >&2
+    return 1
+  fi
+  if grep -q '^valkey-server' "$MOCK_CALLS"; then
+    echo 'non-zero Sentinel was invoked without a confirmed topology' >&2
+    return 1
+  fi
 }
 
 case_sentinel_valid_response_rewrites_monitor() {
@@ -298,8 +434,16 @@ for test_case in \
   case_empty_response_keeps_old_replicaof \
   case_transient_failure_uses_eventual_master_answer \
   case_bootstrap_self_master_has_no_replicaof \
+  case_server_first_boot_uses_initial_sentinel \
+  case_initial_ordinal_zero_server_bootstraps_without_sentinel \
+  case_former_master_restart_uses_sentinel_service \
+  case_configless_ordinal_zero_server_recovers_failover_topology \
   case_sentinel_restart_keeps_old_monitor \
-  case_sentinel_bootstrap_monitors_itself \
+  case_initial_sentinel_bootstrap_monitors_itself \
+  case_sentinel_first_boot_uses_initial_sentinel \
+  case_configless_ordinal_zero_sentinel_recovers_failover_topology \
+  case_configless_sentinel_waits_for_surviving_peer \
+  case_configless_nonzero_sentinel_refuses_self_monitor_without_peers \
   case_sentinel_valid_response_rewrites_monitor \
   case_custom_username_server_config \
   case_custom_username_sentinel_config \

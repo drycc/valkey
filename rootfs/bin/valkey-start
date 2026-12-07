@@ -63,6 +63,74 @@ query_master_info() {
     return 1
 }
 
+resolve_host_addresses() {
+    local output
+    output=$(getent ahosts "$1" 2>/dev/null) || return 1
+    [[ -n "${output}" ]] || return 1
+    printf '%s\n' "${output}" | awk '{print $1}' | sort -u
+}
+
+########################
+# Queries every Sentinel behind the headless Service during first boot.
+# Returns:
+#   0 - a Sentinel answered with a valid master on stdout
+#   1 - the Service contains only this pod, so ordinal zero may bootstrap
+#   2 - a peer exists or DNS is unresolved; bootstrap is unsafe
+#########################
+query_initial_master_info() {
+    local announce_host="${1:?announce host is required}"
+    local retries="${2:-${DRYCC_VALKEY_MASTER_QUERY_RETRIES:-30}}"
+    local interval="${3:-${DRYCC_VALKEY_MASTER_QUERY_INTERVAL:-2}}"
+    local sentinel_service="${DRYCC_VALKEY_SENTINEL}"
+    local attempt service_address self_address
+    local self_output service_output
+    local peer_observed=false
+    local identity_ready=false
+    local service_ready=false
+    local is_self
+    local -a self_addresses=()
+    local -a service_addresses=()
+
+    for ((attempt = 1; attempt <= retries; attempt += 1)); do
+        identity_ready=false
+        service_ready=false
+        self_addresses=()
+        service_addresses=()
+        if self_output=$(resolve_host_addresses "${announce_host}"); then
+            identity_ready=true
+            mapfile -t self_addresses <<<"${self_output}"
+        fi
+        if service_output=$(resolve_host_addresses "${sentinel_service}"); then
+            service_ready=true
+            mapfile -t service_addresses <<<"${service_output}"
+        fi
+        for service_address in "${service_addresses[@]}"; do
+            is_self=false
+            for self_address in "${self_addresses[@]}"; do
+                if [[ "${service_address}" == "${self_address}" ]]; then
+                    is_self=true
+                    break
+                fi
+            done
+            if [[ "${is_self}" == false ]]; then
+                # A remote Service endpoint rules out initial bootstrap even if
+                # its Sentinel is temporarily unavailable. Keep this sticky
+                # across transient DNS failures.
+                peer_observed=true
+            fi
+            if DRYCC_VALKEY_SENTINEL="${service_address}" get_master_info; then
+                return 0
+            fi
+        done
+        sleep "${interval}"
+    done
+
+    if [[ "${peer_observed}" == false && "${identity_ready}" == true && "${service_ready}" == true ]]; then
+        return 1
+    fi
+    return 2
+}
+
 start_valkey_proxy() {
     HAPROXY_CONFIG_FILE=/data/proxy/haproxy.cfg
     /scripts/haproxy-config.sh "${HAPROXY_CONFIG_FILE}" &&
@@ -73,18 +141,24 @@ start_valkey_proxy() {
 start_valkey_server() {
     announce_ip="$1"
     VALKEY_CONFIG_FILE=/data/server/valkey.conf
+    local first_boot=false
     if [ ! -f "${VALKEY_CONFIG_FILE}" ]; then
         cp -rf /etc/valkey/valkey-default.conf "${VALKEY_CONFIG_FILE}"
+        first_boot=true
     fi
 
     local old_replicaof=""
     old_replicaof=$(grep -E '^[[:space:]]*replicaof[[:space:]]+\S+' "${VALKEY_CONFIG_FILE}" | tail -n 1 || true)
     local master_info=""
+    local initial_discovery_status=0
     if [[ -n "${old_replicaof}" ]]; then
         # A restart already has a topology to fall back to; only wait briefly for a fresh answer.
         master_info=$(query_master_info 5 2) || true
+    elif [[ "${first_boot}" == true ]]; then
+        master_info=$(query_initial_master_info "${announce_ip}" 30 2) || initial_discovery_status=$?
     else
-        # First boot or a former master: wait for Sentinel, but never guess a topology.
+        # A former master has no replicaof directive, but must still discover the
+        # current topology through any available Sentinel after a restart.
         master_info=$(query_master_info 30 2) || true
     fi
 
@@ -119,6 +193,10 @@ start_valkey_server() {
         # reconfigures the replication target at runtime once it is reachable again.
         log "WARNING: cannot confirm the current master through Sentinel; keeping the previous replication topology"
         printf "\n%s" "${old_replicaof}" >>"${VALKEY_CONFIG_FILE}"
+    elif [[ ${initial_discovery_status} -eq 1 && "${announce_ip}" =~ ^drycc-valkey-0\.drycc-valkey(\.|$) ]]; then
+        # A sole ordinal zero is the initial primary, including single-replica
+        # installations. Peers or unresolved DNS never take this branch.
+        :
     else
         error "Cannot confirm the master through Sentinel and no previous replication topology exists; refusing to start as an unconfirmed master"
     fi
@@ -135,13 +213,14 @@ start_valkey_sentinel() {
     local old_monitor=""
     old_monitor=$(grep -E '^[[:space:]]*sentinel[[:space:]]+monitor[[:space:]]+\S+' "${VALKEY_SENTINEL_CONFIG_FILE}" | tail -n 1 || true)
     local master_info=""
+    local initial_discovery_status=0
     if [[ -n "${old_monitor}" ]]; then
         # A restart already has a topology to fall back to; only wait briefly for a fresh answer.
         master_info=$(query_master_info 5 2) || true
     else
-        # During the first bootstrap the local Sentinel is not running yet, so a long
-        # retry loop cannot succeed and would only delay the cluster from forming.
-        master_info=$(query_master_info 3 2) || true
+        # A replacement may find existing peers whose Sentinels are temporarily
+        # unavailable. Use the server retry budget before refusing to start.
+        master_info=$(query_initial_master_info "${announce_ip}" 30 2) || initial_discovery_status=$?
     fi
 
     # Clean old
@@ -179,9 +258,12 @@ start_valkey_sentinel() {
         # Keep the last known topology on restart instead of monitoring ourselves.
         log "WARNING: cannot confirm the current master through Sentinel; keeping the previous monitor configuration"
         printf "\n%s" "${old_monitor}" >>"${VALKEY_SENTINEL_CONFIG_FILE}"
-    else
-        # Initial bootstrap: the first pod monitors its own Valkey server.
+    elif [[ ${initial_discovery_status} -eq 1 && "${announce_ip}" =~ ^drycc-valkey-0\.drycc-valkey(\.|$) ]]; then
+        # Ordered StatefulSet creation proves that a resolvable ordinal zero whose
+        # Service has no remote endpoints is the initial or single-replica pod.
         printf "\nsentinel monitor drycc %s %s 2" "${announce_ip}" "${SERVER_PORT}" >>"${VALKEY_SENTINEL_CONFIG_FILE}"
+    else
+        error "Cannot confirm the master through an established Sentinel; refusing to create an independent monitor"
     fi
     exec valkey-server "${VALKEY_SENTINEL_CONFIG_FILE}" --sentinel
 }

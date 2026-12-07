@@ -60,6 +60,7 @@ function run-valkey-node() {
     podman run -d \
       --rm \
       --network "$NETWORK_NAME" \
+      --network-alias drycc-valkey \
       --network-alias "${NODE_HOSTS[$index]}" \
       --network-alias "${NODE_FQDNS[$index]}" \
       --env "REDISCLI_AUTH=$DRYCC_VALKEY_PASSWORD" \
@@ -71,9 +72,9 @@ function run-valkey-node() {
       "$VALKEY_IMAGE" \
       sleep infinity >/dev/null
 
-    podman exec --env "DRYCC_VALKEY_SENTINEL=${NODE_HOSTS[0]}" "$name" \
+    podman exec --env "DRYCC_VALKEY_SENTINEL=drycc-valkey" "$name" \
       init-stack valkey-start server "${NODE_HOSTS[$index]}" >"${LOG_DIR}/${name}-server.log" 2>&1 &
-    podman exec --env "DRYCC_VALKEY_SENTINEL=${NODE_HOSTS[0]}" "$name" \
+    podman exec --env "DRYCC_VALKEY_SENTINEL=drycc-valkey" "$name" \
       init-stack valkey-start sentinel "${NODE_HOSTS[$index]}" >"${LOG_DIR}/${name}-sentinel.log" 2>&1 &
 }
 
@@ -111,16 +112,16 @@ function start-valkey-proxy() {
       "$VALKEY_IMAGE" \
       sleep infinity >/dev/null
 
-    podman exec --env "DRYCC_VALKEY_SENTINEL=${NODE_HOSTS[0]}" "$CONTAINER_PROXY_NAME" \
+    podman exec --env "DRYCC_VALKEY_SENTINEL=drycc-valkey" "$CONTAINER_PROXY_NAME" \
       init-stack valkey-start proxy >"${LOG_DIR}/proxy.log" 2>&1 &
 }
 
 function clean-valkey() {
     {
-        podman kill "$CONTAINER_PROXY_NAME"
-        podman kill "$CONTAINER_SLAVE1_NAME"
-        podman kill "$CONTAINER_SLAVE2_NAME"
-        podman kill "$CONTAINER_MASTER_NAME"
+        podman rm -f "$CONTAINER_PROXY_NAME"
+        podman rm -f "$CONTAINER_SLAVE1_NAME"
+        podman rm -f "$CONTAINER_SLAVE2_NAME"
+        podman rm -f "$CONTAINER_MASTER_NAME"
         podman network rm -f "$NETWORK_NAME"
     } >>/dev/null 2>&1 || true
 }
@@ -137,6 +138,20 @@ function get-master-info() {
 
 function current-master-host() {
     get-master-info "$1" | sed -n '1p' | tr -d '\r'
+}
+
+function wait-for-initial-primary() {
+    local sentinel_master=""
+    for ((i = 1; i <= 120; i += 1)); do
+        sentinel_master=$(current-master-host "$CONTAINER_MASTER_NAME" 2>/dev/null || true)
+        if [[ "$sentinel_master" == "${NODE_HOSTS[0]}" ]] &&
+          podman exec "$CONTAINER_MASTER_NAME" init-stack valkey-cli -p 6379 info replication 2>/dev/null |
+            tr -d '\r' | grep -q '^role:master'; then
+            return 0
+        fi
+        sleep 2s
+    done
+    return 1
 }
 
 function wait-for-proxy() {
@@ -184,6 +199,36 @@ function wait-for-replication() {
         fi
         sleep 2s
     done
+    return 1
+}
+
+function wait-for-node-topology() {
+    local index="$1"
+    local expected_master="$2"
+    local container="${CONTAINER_NAMES[$index]}"
+    local sentinel_master=""
+    local replication=""
+    for ((i = 1; i <= 60; i += 1)); do
+        sentinel_master=$(current-master-host "$container" 2>/dev/null || true)
+        replication=$(podman exec "$container" init-stack valkey-cli -p 6379 info replication 2>/dev/null | tr -d '\r' || true)
+        if [[ -n "$sentinel_master" && "$sentinel_master" != "$expected_master" ]]; then
+            echo "node ${index} created an independent monitor for ${sentinel_master}; expected ${expected_master}" >&2
+            return 1
+        fi
+        if grep -q '^role:master' <<<"$replication"; then
+            echo "node ${index} started as an un-replicated writable primary" >&2
+            return 1
+        fi
+        if [[ "$sentinel_master" == "$expected_master" ]] &&
+          grep -q '^role:slave' <<<"$replication" &&
+          grep -q "^master_host:${expected_master}" <<<"$replication" &&
+          grep -q '^master_link_status:up' <<<"$replication"; then
+            return 0
+        fi
+        sleep 2s
+    done
+    echo "node ${index} did not rejoin primary ${expected_master}; Sentinel reports '${sentinel_master}'" >&2
+    echo "$replication" >&2
     return 1
 }
 
@@ -300,6 +345,10 @@ fi
 "${ROOT_DIR}/_test/valkey-start-test.sh" "$CONTAINER_PROXY_NAME" || fail "valkey-start behavior checks failed"
 "${ROOT_DIR}/_test/prestop-test.sh" "$CONTAINER_PROXY_NAME" || fail "preStop behavior checks failed"
 
+# The chart uses ordered StatefulSet startup. Reproduce that guarantee instead
+# of letting higher ordinals appear while ordinal zero is still proving that no
+# established peers exist.
+wait-for-initial-primary || fail "ordinal zero did not complete initial bootstrap"
 start-valkey-slave1
 start-valkey-slave2
 wait-for-proxy || fail "HAProxy did not become ready after the Sentinels started"
@@ -370,6 +419,46 @@ wait-for-proxy || fail "HAProxy did not recover after Sentinel failover"
 assert-proxy-read-write after-failover
 assert-proxy-routes-current-master
 echo "HAProxy closed stale sessions and routed new clients to the new master..."
+
+# Replace ordinal zero with empty /data after failover. Its own Sentinel cannot
+# answer yet, so it must learn the promoted primary from the surviving peers.
+failover_master=$(current-master-host "$CONTAINER_MASTER_NAME")
+failover_master_index=""
+for i in 1 2; do
+    if [[ "${NODE_HOSTS[$i]}" == "$failover_master" ]]; then
+        failover_master_index="$i"
+    fi
+done
+[[ -n "$failover_master_index" ]] || fail "controlled failover did not promote a non-zero node: ${failover_master}"
+podman rm -f "$CONTAINER_MASTER_NAME" >/dev/null
+start-valkey-master
+wait-for-node-topology 0 "$failover_master" ||
+  fail "config-less ordinal-zero replacement did not recover the failover topology"
+wait-for-quorum "$CONTAINER_MASTER_NAME" || fail "ordinal-zero Sentinel did not rejoin the existing quorum"
+wait-for-replication "$CONTAINER_MASTER_NAME" || fail "replication did not recover after ordinal-zero replacement"
+assert-proxy-read-write after-ordinal-zero-replacement
+assert-proxy-routes-current-master
+echo "Config-less ordinal-zero replacement recovered the promoted primary..."
+
+# Keep ordinal zero down and replace the other non-primary node. The remaining
+# primary's Sentinel is an established peer, so the replacement must not create
+# an independent self-monitor merely because ordinal zero is unavailable.
+other_replica_index=$((3 - failover_master_index))
+podman rm -f "$CONTAINER_MASTER_NAME" >/dev/null
+podman rm -f "${CONTAINER_NAMES[$other_replica_index]}" >/dev/null
+start-node-by-index "$other_replica_index"
+wait-for-node-topology "$other_replica_index" "$failover_master" ||
+  fail "config-less non-zero replacement self-monitored while ordinal zero was unavailable"
+wait-for-quorum "${CONTAINER_NAMES[$failover_master_index]}" ||
+  fail "non-zero replacement did not rejoin the surviving Sentinel"
+start-valkey-master
+wait-for-node-topology 0 "$failover_master" || fail "ordinal zero did not recover after the non-zero replacement"
+wait-for-proxy || fail "HAProxy did not recover after config-less replacements"
+wait-for-quorum "$CONTAINER_MASTER_NAME" || fail "Sentinel quorum did not recover after config-less replacements"
+wait-for-replication "$CONTAINER_MASTER_NAME" || fail "replication did not recover after config-less replacements"
+assert-proxy-read-write after-configless-replacements
+assert-proxy-routes-current-master
+echo "Config-less non-zero replacement joined an established peer without ordinal zero..."
 
 for container in "$CONTAINER_MASTER_NAME" "$CONTAINER_SLAVE1_NAME" "$CONTAINER_SLAVE2_NAME"; do
     echo "check sentinel $container get master..."
