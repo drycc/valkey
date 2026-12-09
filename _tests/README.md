@@ -53,7 +53,7 @@ python3, curl, and nested-container support.
 - `podman`, `kind`, `kubectl`, `helm`, `python3`, and `curl` on `PATH`.
 - `kind` runs on podman (`KIND_EXPERIMENTAL_PROVIDER=podman`) and rootless
   podman needs cgroup v2 with user delegation.
-- `make podman-build` can pull `registry.drycc.cc/drycc/base:${CODENAME}`.
+- `make podman-build` can pull `${DEV_REGISTRY}/drycc/base:${CODENAME}`.
 - `DEV_REGISTRY` and `CODENAME` are injected by Woodpecker and are required;
   there are no defaults. The harness uses them for the built image tag and the
   chart's `imageRegistry`.

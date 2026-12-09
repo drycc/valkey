@@ -1,7 +1,7 @@
 imageOrg: "drycc"
 imagePullPolicy: "IfNotPresent"
 imageTag: "canary"
-imageRegistry: "registry.drycc.cc"
+# imageRegistry is supplied per run from the Woodpecker-injected DEV_REGISTRY.
 clusterDomain: "cluster.local"
 
 diagnosticMode:

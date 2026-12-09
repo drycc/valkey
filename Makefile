@@ -26,7 +26,7 @@ dev:
 # For cases where we're building from local
 # We also alter the RC file to set the image name.
 podman-build:
-	podman build --build-arg CODENAME=${CODENAME} -t ${IMAGE} rootfs
+	podman build --build-arg CODENAME=${CODENAME} --build-arg DEV_REGISTRY=${DEV_REGISTRY} -t ${IMAGE} rootfs
 	podman tag ${IMAGE} ${MUTABLE_IMAGE}
 
 test: test-config podman-build test-style
