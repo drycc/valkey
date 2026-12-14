@@ -129,11 +129,11 @@ call_args="${TMP_DIR}/args"
 : >"$call_file"
 : >"$call_args"
 master_response="drycc-valkey-0.drycc-valkey"
-# shellcheck disable=SC2329  # invoked indirectly by the sourced readiness wait
+# shellcheck disable=SC2329,SC2317  # indirect test double called by the sourced readiness wait
 get-master-info() {
     printf '%s\n6379\n' "$master_response"
 }
-# shellcheck disable=SC2329  # invoked indirectly by the sourced readiness wait
+# shellcheck disable=SC2329,SC2317  # indirect test double called by the sourced readiness wait
 podman() {
     local calls
     printf '%s\n' "$*" >>"$call_args"
@@ -158,7 +158,7 @@ grep -q -- '--json -p 26379 sentinel replicas drycc' "$call_args" \
 
 # A master change during the wait is not a successful controlled failover.
 master_response="drycc-valkey-0.drycc-valkey"
-# shellcheck disable=SC2329  # invoked indirectly by the sourced readiness wait
+# shellcheck disable=SC2329,SC2317  # indirect test double called by the sourced readiness wait
 get-master-info() {
     if [[ ! -s "$call_file" ]]; then
         printf 'drycc-valkey-0.drycc-valkey\n6379\n'
@@ -173,11 +173,13 @@ fi
 
 # A persistent ineligible response times out and leaves that exact evidence.
 master_response="drycc-valkey-0.drycc-valkey"
+# shellcheck disable=SC2329,SC2317  # indirect test double called by the sourced readiness wait
 get-master-info() {
     printf '%s\n' "$master_response"
     printf '6379\n'
 }
 : >"$call_file"
+# shellcheck disable=SC2329,SC2317  # indirect test double called by the sourced readiness wait
 podman() {
     local calls
     calls=$(cat "$call_file")
