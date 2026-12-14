@@ -19,6 +19,8 @@ for node_host in "${NODE_HOSTS[@]}"; do
     NODE_FQDNS+=("${node_host}.testing.svc.cluster.local")
 done
 LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/valkey-haproxy-test.XXXXXX")
+# shellcheck source=/dev/null
+source "${ROOT_DIR}/_test/sentinel-replicas.sh"
 SUBSCRIBE_PID=""
 
 function dump-logs {
@@ -428,6 +430,8 @@ SUBSCRIBE_PID=$!
 wait-for-subscriber || fail "SUBSCRIBE connection did not become ready"
 
 old_master=$(current-master-host "$CONTAINER_MASTER_NAME")
+wait-for-sentinel-replicas "$CONTAINER_MASTER_NAME" "$old_master" \
+  || fail "Sentinel did not report a promotable replica for $old_master before the controlled failover"
 failover_response=$(trigger-sentinel-failover || true)
 [[ "$failover_response" == 'OK' ]] || fail "unable to trigger controlled Sentinel failover: ${failover_response}"
 wait-for-master-change "$old_master" || fail "Sentinel master did not change"

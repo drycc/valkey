@@ -34,6 +34,7 @@ test: test-config podman-build test-style
 
 test-config:
 	./_test/haproxy-config-test.sh
+	./_test/sentinel-replicas-test.sh
 
 test-style:
 	${DEV_ENV_CMD} shellcheck $(SHELL_SCRIPTS)
