@@ -17,15 +17,18 @@ HAProxy's `default-server weight 0` is wrong.
 
 ## Goals
 
-- Parse `SENTINEL REPLICAS drycc` into per-replica fields without depending on
-  replica output order.
-- Require an expected non-master replica with no `s_down` or `o_down` flag,
-  `slave-repl-state=online`, `master-link-status=ok`, and positive
-  `slave-priority` before triggering the controlled failover.
+- Parse the JSON object array from `valkey-cli --json SENTINEL REPLICAS drycc`
+  into per-replica fields without depending on replica output order.
+- Require an expected non-master replica with no `s_down`, `o_down`, or
+  `disconnected` flag, a nonempty run ID, `master-link-status=ok`, positive
+  `slave-priority`, `last-ok-ping-reply <= 5000` ms, `info-refresh <= 30000` ms,
+  and `master-link-down-time <= down-after-milliseconds * 10` before triggering
+  the controlled failover.
 - Use a bounded wait and preserve the Sentinel replica response when readiness
-  does not converge.
-- Exercise healthy, rebooting, down, stale/offline, zero-priority, wrong-replica,
-  and recovery fixtures in a host-only regression.
+  does not converge. The expected master identity must remain unchanged.
+- Exercise healthy, reordered, disconnected, down, stale, offline, zero-priority,
+  wrong-replica, wrong-master, malformed, recovery, and changed-master fixtures
+  in a host-only regression.
 
 ## Non-goals and anti-goals
 
@@ -44,13 +47,15 @@ HAProxy's `default-server weight 0` is wrong.
 
 ## Design
 
-Add a test-only helper that reads Sentinel's CLI array output and evaluates
-replicas by `name`/`ip` and `port`, not by array position. The controlled
-failover path first waits for the current master's other replicas to satisfy
-the eligibility predicate. A host-only test script covers the parser and
-predicate independently of Podman and the image build. The existing integration
-path then uses that predicate before `trigger-sentinel-failover` and prints the
-current replica response on timeout.
+Add a test-only helper that reads Sentinel's JSON object array and evaluates
+replicas by `name`/`ip` and `port`, not by array position. Sentinel commands use
+port `26379`; the data port returned in the master address is used only to check
+replica identity and reported master topology. The controlled failover path
+first waits for the expected master's other replicas to satisfy the eligibility
+predicate and rejects a changed master identity. A host-only test script covers
+the parser and predicate independently of Podman and the image build. The
+existing integration path then uses that predicate before
+`trigger-sentinel-failover` and retains the current replica response on timeout.
 
 Verification runs the new host regression, existing HAProxy configuration and
 chart tests, ShellCheck, and the normal Woodpecker container integration on both

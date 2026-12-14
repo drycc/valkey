@@ -430,8 +430,8 @@ SUBSCRIBE_PID=$!
 wait-for-subscriber || fail "SUBSCRIBE connection did not become ready"
 
 old_master=$(current-master-host "$CONTAINER_MASTER_NAME")
-wait-for-sentinel-replicas "$CONTAINER_MASTER_NAME" \
-  || fail "Sentinel did not report a promotable replica before the controlled failover"
+wait-for-sentinel-replicas "$CONTAINER_MASTER_NAME" "$old_master" \
+  || fail "Sentinel did not report a promotable replica for $old_master before the controlled failover"
 failover_response=$(trigger-sentinel-failover || true)
 [[ "$failover_response" == 'OK' ]] || fail "unable to trigger controlled Sentinel failover: ${failover_response}"
 wait-for-master-change "$old_master" || fail "Sentinel master did not change"

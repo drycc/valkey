@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Change test code and its documentation only; do not change HAProxy weights, production chart values, or Sentinel election behavior.
-- Parse replicas by identity, not array position; require no `s_down`/`o_down`, `slave-repl-state=online`, `master-link-status=ok`, and positive `slave-priority` for at least one non-master replica.
+- Parse replicas by identity, not array position; require no `s_down`/`o_down`/`disconnected`, a nonempty run ID, `master-link-status=ok`, positive `slave-priority`, fresh Ping/INFO fields, and bounded master-link downtime for at least one non-master replica. Sentinel queries use JSON on port `26379`.
 - Use a bounded 120-second wait; no fixed sleep or blind failover retry.
 - Do not invent `DEV_REGISTRY` or `CODENAME` defaults.
 
@@ -38,11 +38,11 @@
 
 **Interfaces:**
 - `sentinel-replicas-ready <master-host> <master-port> <node-host...>` reads raw `SENTINEL REPLICAS drycc` output on stdin and returns success only when at least one expected non-master replica is eligible.
-- `wait-for-sentinel-replicas <source-container>` polls for at most 120 seconds and writes each response to `$LOG_DIR/sentinel-replicas-before-failover.log`.
+- `wait-for-sentinel-replicas <source-container> <expected-master-host>` polls for at most 120 seconds, rejects a changed master identity, and writes each response to `$LOG_DIR/sentinel-replicas-before-failover.log`.
 
-- [ ] **Step 1: Write failing host fixtures.** Cover healthy output, reordered fields/replicas, `s_down` and `o_down`, offline state, non-ok link state, zero priority, wrong-only replicas, empty/malformed output, and initial ineligibility followed by recovery. Assert the integration script calls the wait before `trigger-sentinel-failover` and the Makefile registers the regression.
+- [ ] **Step 1: Write failing host fixtures.** Use the real JSON object-array shape to cover healthy output, reordered fields/replicas, `s_down`, `o_down`, `disconnected`, offline state, non-ok link state, zero priority, stale Ping/INFO, excessive link downtime, wrong-only replicas, wrong master, empty/malformed output, recovery, and changed master identity. Assert the integration script calls the wait with the expected master before `trigger-sentinel-failover` and the Makefile registers the regression.
 - [ ] **Step 2: Verify RED.** Run `./_test/sentinel-replicas-test.sh`; expect failure because the helper and integration gate are absent.
-- [ ] **Step 3: Implement the parser and bounded wait.** Parse CLI array groups into key/value fields, identify replicas by `name` or `ip` plus `port`, require the eligibility fields in the spec, and preserve the latest raw response in `LOG_DIR`.
+- [ ] **Step 3: Implement the parser and bounded wait.** Parse the JSON object array, identify replicas by `name` or `ip` plus `port`, require the eligibility fields in the spec, query Sentinel with `--json -p 26379`, reject a changed expected master, and preserve the latest raw response in `LOG_DIR`.
 - [ ] **Step 4: Verify GREEN.** Run the new regression, `./_test/haproxy-config-test.sh`, `make test-chart`, and ShellCheck over `_test/*.sh _tests/*.sh`; expect all to pass.
 - [ ] **Step 5: Commit.** Commit as `test(valkey): wait for promotable sentinel replicas`.
 - [ ] **Step 6: Verify both architectures.** Push the test branch, confirm both `test-linux` workflows and all dependent publication gates pass, then update the design status to `implemented`.
