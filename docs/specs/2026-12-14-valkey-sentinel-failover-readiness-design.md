@@ -1,7 +1,7 @@
 # Valkey Sentinel Failover Readiness Design
 
 **Date:** 2026-12-14
-**Status:** not implemented
+**Status:** implemented
 
 ## Intent
 
@@ -10,10 +10,9 @@ Sentinel reports at least one replica as eligible for promotion. Server-side
 `role=slave` and `master_link_status=up` do not prove that Sentinel has cleared
 its own reboot/down or stale-replication conditions.
 
-Pipeline #680 reached `+reboot` for both replicas and then aborted with
-`-failover-abort-no-good-slave`. The same configuration passed #679, so the
-failure is a readiness race in the test's synchronization, not evidence that
-HAProxy's `default-server weight 0` is wrong.
+The readiness check must cover Sentinel's replica flags, freshness, and link
+state. It must not infer eligibility from a healthy HAProxy route or change
+HAProxy's `default-server weight 0` to bypass a missing Sentinel condition.
 
 ## Goals
 
@@ -57,6 +56,14 @@ the parser and predicate independently of Podman and the image build. The
 existing integration path then uses that predicate before
 `trigger-sentinel-failover` and retains the current replica response on timeout.
 
-Verification runs the new host regression, existing HAProxy configuration and
-chart tests, ShellCheck, and the normal Woodpecker container integration on both
-architectures. The design becomes implemented only after those gates pass.
+## Verification evidence
+
+- The host regression covers real JSON shapes, reordered output, disconnected,
+  down, stale and offline states, zero priority, wrong identities, recovery,
+  changed master identity, and exact timeout evidence.
+- HAProxy configuration tests, chart rendering tests, Bash syntax checks, and
+  ShellCheck pass.
+- Woodpecker pipeline #682 at `2ea2cb5b95a052317af1aa062aecc7a6cc52f385`
+  passed both `test-linux` architectures, kind E2E, and all image, chart, and
+  manifest publication gates. Its extended log records PASS for `install`,
+  `auth`, `failover`, `persistence`, `scale`, `upgrade`, and `force-failover`.
