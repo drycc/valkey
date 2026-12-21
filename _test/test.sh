@@ -56,6 +56,40 @@ function ensure-network() {
     fi
 }
 
+function start-sentinel() {
+    local index="$1"
+    local name="${CONTAINER_NAMES[$index]}"
+    podman exec --env "DRYCC_VALKEY_SENTINEL=drycc-valkey" "$name" \
+      init-stack valkey-start sentinel "${NODE_HOSTS[$index]}" >>"${LOG_DIR}/${name}-sentinel.log" 2>&1 &
+}
+
+function stop-sentinel() {
+    local container="$1"
+    # Keep the Valkey server and its replication link alive; only Sentinel
+    # quorum is removed so the proxy readiness path is exercised without
+    # forcing every replica through a run_id change and Sentinel reboot.
+    # The runtime image does not ship pkill/pgrep; find the Sentinel process
+    # through /proc. Valkey rewrites its process title to "valkey-server ...
+    # [sentinel]", so match the Sentinel port and title, and never match self.
+    podman exec "$container" bash -c '
+        for proc in /proc/[0-9]*; do
+            pid=${proc##*/}
+            [[ "$pid" == "$$" ]] && continue
+            cmdline=$(tr "\0" " " <"$proc/cmdline" 2>/dev/null) || continue
+            case "$cmdline" in
+                *valkey-server*26379*|*valkey-sentinel*|*"[sentinel]"*) kill -TERM "$pid" 2>/dev/null || true ;;
+            esac
+        done
+    ' >/dev/null 2>&1 || true
+    for ((i = 1; i <= 30; i += 1)); do
+        if ! podman exec "$container" init-stack valkey-cli -p 26379 ping >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1s
+    done
+    fail "Sentinel in ${container} did not stop"
+}
+
 function run-valkey-node() {
     local index="$1"
     local name="${CONTAINER_NAMES[$index]}"
@@ -76,8 +110,7 @@ function run-valkey-node() {
 
     podman exec --env "DRYCC_VALKEY_SENTINEL=drycc-valkey" "$name" \
       init-stack valkey-start server "${NODE_HOSTS[$index]}" >"${LOG_DIR}/${name}-server.log" 2>&1 &
-    podman exec --env "DRYCC_VALKEY_SENTINEL=drycc-valkey" "$name" \
-      init-stack valkey-start sentinel "${NODE_HOSTS[$index]}" >"${LOG_DIR}/${name}-sentinel.log" 2>&1 &
+    start-sentinel "$index"
 }
 
 function start-valkey-master() {
@@ -286,35 +319,44 @@ function assert-proxy-routes-current-master() {
       fail "proxy run_id '${proxy_id}' does not match Sentinel master run_id '${master_id}'"
 }
 
+# trigger-sentinel-failover <source-container> <expected-master>: request a
+# controlled failover and wait for the master address to change. A successful
+# SENTINEL FAILOVER reply only means the request was accepted; Sentinel can
+# still abort during replica selection. If it aborts, re-check replica
+# eligibility before requesting again within the bounded deadline.
 function trigger-sentinel-failover() {
-    local response
-    for ((i = 1; i <= 60; i += 1)); do
-        response=$(podman exec "$CONTAINER_MASTER_NAME" init-stack valkey-cli -p 26379 \
-          SENTINEL FAILOVER drycc 2>&1 | normalize-cli-output)
-        if [[ "$response" == 'OK' ]]; then
-            printf '%s\n' "$response"
+    local source_container="$1"
+    local expected_master="$2"
+    local deadline=$((SECONDS + 120))
+    local response current_master state_rc
+    while (( SECONDS < deadline )); do
+        current_master=$(current-master-host "$source_container" 2>/dev/null || true)
+        if [[ -n "$current_master" && "$current_master" != "$expected_master" ]]; then
             return 0
         fi
-        if [[ "$response" != *NOGOODSLAVE* ]]; then
-            printf '%s\n' "$response"
+        state_rc=0
+        sentinel-failover-state "$source_container" >/dev/null || state_rc=$?
+        if (( state_rc == 0 )); then
+            sleep 2s
+            continue
+        fi
+        if (( state_rc == 2 )); then
+            sleep 2s
+            continue
+        fi
+        if ! sentinel-replicas-currently-ready "$source_container" "$expected_master"; then
+            sleep 2s
+            continue
+        fi
+        response=$(podman exec "$source_container" init-stack valkey-cli -p 26379 \
+          SENTINEL FAILOVER drycc 2>&1 | normalize-cli-output)
+        if [[ "$response" != 'OK' && "$response" != *NOGOODSLAVE* ]]; then
+            printf 'unexpected SENTINEL FAILOVER reply: %s\n' "$response" >&2
             return 1
         fi
         sleep 2s
     done
-    printf '%s\n' "$response"
-    return 1
-}
-
-function wait-for-master-change() {
-    local old_master="$1"
-    local new_master=""
-    for ((i = 1; i <= 60; i += 1)); do
-        new_master=$(current-master-host "$CONTAINER_MASTER_NAME")
-        if [[ -n "$new_master" && "$new_master" != "$old_master" ]]; then
-            return 0
-        fi
-        sleep 2s
-    done
+    printf 'Sentinel failover did not complete for %s\n' "$expected_master" >&2
     return 1
 }
 
@@ -389,8 +431,10 @@ if [[ "${KEYS}" == "" ]]; then
     fail "there is no data from the database"
 fi
 
-# Stop only the non-master nodes. The Valkey master remains healthy, but two
-# Sentinels are gone, so the mixed check must reject new proxy connections.
+# Stop only the non-master Sentinels. The Valkey master and every replica keep
+# running, but two of three Sentinels are gone, so the mixed check must reject
+# new proxy connections. Stopping only Sentinel keeps replica run_ids and their
+# replication links stable for the controlled failover that follows.
 old_master=$(current-master-host "$CONTAINER_MASTER_NAME")
 master_index=""
 for i in 0 1 2; do
@@ -403,7 +447,7 @@ stopped_indices=()
 for i in 0 1 2; do
     if [[ "$i" -ne "$master_index" ]]; then
         stopped_indices+=("$i")
-        podman kill "${CONTAINER_NAMES[$i]}" >/dev/null
+        stop-sentinel "${CONTAINER_NAMES[$i]}"
     fi
 done
 podman exec "${CONTAINER_NAMES[$master_index]}" init-stack valkey-cli \
@@ -413,7 +457,7 @@ wait-for-proxy-unavailable || fail "proxy still accepts new connections without 
 echo "HAProxy rejects new connections without a Sentinel majority..."
 
 for i in "${stopped_indices[@]}"; do
-    start-node-by-index "$i"
+    start-sentinel "$i"
 done
 wait-for-proxy || fail "HAProxy did not recover after the Sentinel majority returned"
 wait-for-quorum "$CONTAINER_MASTER_NAME" || fail "Sentinel quorum did not recover"
@@ -431,10 +475,9 @@ wait-for-subscriber || fail "SUBSCRIBE connection did not become ready"
 
 old_master=$(current-master-host "$CONTAINER_MASTER_NAME")
 wait-for-sentinel-replicas "$CONTAINER_MASTER_NAME" "$old_master" \
-  || fail "Sentinel did not report a promotable replica for $old_master before the controlled failover"
-failover_response=$(trigger-sentinel-failover || true)
-[[ "$failover_response" == 'OK' ]] || fail "unable to trigger controlled Sentinel failover: ${failover_response}"
-wait-for-master-change "$old_master" || fail "Sentinel master did not change"
+  || fail "Sentinel did not report every expected replica promotable for $old_master before the controlled failover"
+trigger-sentinel-failover "$CONTAINER_MASTER_NAME" "$old_master" \
+  || fail "Sentinel master did not change"
 wait-for-subscriber-exit || fail "existing proxy connection remained open after its master was demoted"
 wait-for-proxy || fail "HAProxy did not recover after Sentinel failover"
 assert-proxy-read-write after-failover

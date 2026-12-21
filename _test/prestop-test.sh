@@ -51,6 +51,23 @@ if [[ "$args" == *FAILOVER* ]]; then
   esac
   exit 0
 fi
+if [[ "$args" == *'SENTINEL MASTER drycc'* ]]; then
+  case "${MOCK_SENTINEL_FAILOVER_STATE:-none}" in
+    active)
+      printf 'name\ndrycc\nfailover-state\nselect_slave\n'
+      ;;
+    aborted)
+      printf 'name\ndrycc\n'
+      ;;
+    fail)
+      exit 1
+      ;;
+    *)
+      printf 'name\ndrycc\nfailover-state\nnone\n'
+      ;;
+  esac
+  exit 0
+fi
 if [[ "$args" == *get-master-addr-by-name* ]]; then
   case "${MOCK_MASTER_ADDR_BEHAVIOR:-other}" in
     fail)
@@ -84,6 +101,14 @@ if [[ "$args" == *role* ]]; then
         printf 'master\n'
       fi
       ;;
+    master_until_second_failover)
+      count=$(cat "$MOCK_STATE_DIR/failover" 2>/dev/null || echo 0)
+      if (( count >= 2 )); then
+        printf 'slave\n'
+      else
+        printf 'master\n'
+      fi
+      ;;
     master_then_slave)
       if (( count == 1 )); then
         printf 'master\n'
@@ -110,6 +135,7 @@ reset_case() {
   export MOCK_ROLE_BEHAVIOR="$1"
   export MOCK_FAILOVER_BEHAVIOR="$2"
   export MOCK_MASTER_ADDR_BEHAVIOR="$3"
+  export MOCK_SENTINEL_FAILOVER_STATE="${4:-none}"
   rm -rf "$MOCK_STATE_DIR"
   mkdir -p "$MOCK_STATE_DIR"
   : >"$MOCK_CALLS"
@@ -218,11 +244,27 @@ case_sentinel_request_phase_is_capped_separately() {
 }
 
 case_sentinel_master_without_demotion_times_out() {
-  reset_case master_forever ok self_hostname
+  reset_case master_forever ok self_hostname active
   if /scripts/prestop-sentinel.sh; then
     echo 'prestop-sentinel reported success while still master' >&2
     return 1
   fi
+}
+
+case_sentinel_retries_aborted_failover() {
+  reset_case master_until_second_failover ok self_hostname aborted
+  /scripts/prestop-sentinel.sh || return 1
+  [[ $(failover_call_count) -eq 2 ]]
+}
+
+case_sentinel_waits_for_in_progress_failover() {
+  reset_case master_forever ok self_hostname active
+  export DRYCC_VALKEY_PRESTOP_TIMEOUT=3
+  if /scripts/prestop-sentinel.sh; then
+    echo 'prestop-sentinel reported success while failover was still running' >&2
+    return 1
+  fi
+  [[ $(failover_call_count) -eq 1 ]]
 }
 
 case_prestop_hooks_coordinate_concurrently() {
@@ -265,6 +307,8 @@ for test_case in \
   case_sentinel_failover_error_is_not_success \
   case_sentinel_request_phase_is_capped_separately \
   case_sentinel_master_without_demotion_times_out \
+  case_sentinel_retries_aborted_failover \
+  case_sentinel_waits_for_in_progress_failover \
   case_prestop_hooks_coordinate_concurrently \
   case_prestop_uses_custom_username; do
   if ("$test_case"); then

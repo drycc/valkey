@@ -20,6 +20,24 @@ request_failover() {
     return 1
 }
 
+sentinel_failover_aborted() {
+    local response state
+    response=$(
+        timeout -s 3 5 \
+        valkey-cli \
+        -h localhost \
+        -p "${SENTINEL_PORT}" \
+        --user "${DRYCC_VALKEY_USERNAME}" \
+        SENTINEL MASTER drycc 2>/dev/null
+    ) || return 1
+    state=$(printf '%s\n' "${response}" | awk '
+        previous == "failover-state" { print; found = 1; exit }
+        { previous = $0 }
+        END { if (!found) exit 1 }
+    ') || state=""
+    [[ -z "${state}" || "${state}" == "none" ]]
+}
+
 request_timeout="${DRYCC_VALKEY_PRESTOP_FAILOVER_REQUEST_TIMEOUT:-15}"
 deadline=$(prestop_deadline)
 # Bound the request phase separately so that most of the budget remains
@@ -54,8 +72,21 @@ if ! retry_until_deadline request_failover "${request_deadline}" 1; then
     error "SENTINEL FAILOVER was not accepted within ${request_timeout}s"
 fi
 
-if retry_until_deadline local_role_is_not_master "${deadline}" 1; then
-    log "Master has been successfully failed over to a different pod."
-    exit 0
-fi
+while (( SECONDS < deadline )); do
+    if local_role_is_not_master; then
+        log "Master has been successfully failed over to a different pod."
+        exit 0
+    fi
+    # SENTINEL FAILOVER returning OK only means the request was accepted. If
+    # the failover aborts during replica selection, request it again while the
+    # preStop budget remains instead of waiting for the deadline to expire.
+    if sentinel_failover_aborted; then
+        log "The accepted Sentinel failover aborted before demotion; requesting again"
+        request_failover || true
+    fi
+    if (( SECONDS + 1 >= deadline )); then
+        break
+    fi
+    sleep 1
+done
 error "Timed out waiting for the local Valkey server to leave the master role"
