@@ -58,7 +58,7 @@ python3, curl, and nested-container support.
   there are no defaults. The harness uses them for the built image tag and the
   chart's `imageRegistry`.
 - `helm dependency build` can pull the `common` chart from
-  `oci://registry.drycc.cc/drycc/charts`.
+  `oci://registry.drycc.dev/drycc/charts`.
 
 ### Scenarios
 

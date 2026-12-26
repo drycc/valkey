@@ -1,7 +1,7 @@
 imageOrg: "drycc"
 imagePullPolicy: "Always"
 imageTag: "canary"
-imageRegistry: "registry.drycc.cc"
+imageRegistry: "registry.drycc.dev"
 clusterDomain: "cluster.local"
 
 ## Enable diagnostic mode
@@ -20,7 +20,7 @@ diagnosticMode:
     - infinity
 
 nodeAffinityPreset:
-  key: "drycc.cc/node"
+  key: "drycc.dev/node"
   type: "soft"
   values:
   - "true"

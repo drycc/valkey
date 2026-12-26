@@ -12,7 +12,7 @@ diagnosticMode:
     - infinity
 
 nodeAffinityPreset:
-  key: "drycc.cc/node"
+  key: "drycc.dev/node"
   type: "soft"
   values:
   - "true"

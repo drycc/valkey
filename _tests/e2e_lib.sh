@@ -322,7 +322,7 @@ install_chart() {
   local tag=${VERSION:?VERSION is not set; build_and_load or ensure_image must run first}
   local registry
   registry=$(valkey_registry)
-  log "helm dependency build charts/valkey (common from oci://registry.drycc.cc)"
+  log "helm dependency build charts/valkey (common from oci://registry.drycc.dev)"
   helm dependency build "$REPO_ROOT/charts/valkey"
   log "install valkey chart into $ns with imageTag=$tag (registry $registry)"
   helm upgrade --install "$VALKEY_RELEASE" "$REPO_ROOT/charts/valkey" \
@@ -351,7 +351,7 @@ upgrade_chart() {
   [ -n "$tag" ] || fail "could not determine an imageTag for the chart upgrade"
   local registry
   registry=$(valkey_registry)
-  log "helm dependency build charts/valkey (common from oci://registry.drycc.cc)"
+  log "helm dependency build charts/valkey (common from oci://registry.drycc.dev)"
   helm dependency build "$REPO_ROOT/charts/valkey"
   log "helm upgrade valkey with $(basename "$values") (imageTag=$tag, registry $registry)"
   helm upgrade "$VALKEY_RELEASE" "$REPO_ROOT/charts/valkey" \

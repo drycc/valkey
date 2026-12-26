@@ -84,7 +84,7 @@ if [[ "$*" == *"get secret valkey-creds"* ]]; then
   exit 0
 fi
 if [[ "$*" == *"get statefulset drycc-valkey"* && "$*" == *jsonpath* ]]; then
-  printf '%s' "${FAKE_STATEFULSET_IMAGE:-registry.drycc.cc/drycc/valkey:e2e-live}"
+  printf '%s' "${FAKE_STATEFULSET_IMAGE:-registry.drycc.dev/drycc/valkey:e2e-live}"
   exit 0
 fi
 if [[ "$*" == *"get pods -l app=drycc-valkey"* && "$*" == *"metadata.name"* ]]; then
@@ -179,7 +179,7 @@ case "${1:-}" in
       if [ -n "${FAKE_CRICTL_IMAGES:-}" ]; then
         printf '%s\n' "$FAKE_CRICTL_IMAGES"
       elif [ -n "${VERSION:-}" ]; then
-        printf '%s %s abc123\n' "${FAKE_IMAGE_REPO:-registry.drycc.cc/drycc/valkey}" "$VERSION"
+        printf '%s %s abc123\n' "${FAKE_IMAGE_REPO:-registry.drycc.dev/drycc/valkey}" "$VERSION"
       fi
     fi
     ;;
@@ -216,7 +216,7 @@ chmod +x "$E2E_TMP/bin/"*
 source "$TEST_DIR/e2e_lib.sh"
 # Test fixture only: the harness itself requires Woodpecker to inject
 # DEV_REGISTRY and has no default.
-export DEV_REGISTRY=registry.drycc.cc
+export DEV_REGISTRY=registry.drycc.dev
 VALKEY_USERNAME="e2e-admin"
 # shellcheck disable=SC2016  # the test password deliberately contains $
 VALKEY_PASSWORD='p&*$s'
@@ -443,9 +443,9 @@ test_build_and_load_uses_exact_commit_tag() {
     else
       bad "VERSION was '$tag'"
     fi
-    assert_called "make -C $REPO_ROOT podman-build DRYCC_REGISTRY=registry.drycc.cc VERSION=$tag CODENAME=bookworm"
-    assert_called "podman save --format docker-archive -o $E2E_TMP/registry.drycc.cc_drycc_valkey_$tag.tar"
-    assert_called "kind load image-archive $E2E_TMP/registry.drycc.cc_drycc_valkey_$tag.tar --name $CLUSTER"
+    assert_called "make -C $REPO_ROOT podman-build DRYCC_REGISTRY=registry.drycc.dev VERSION=$tag CODENAME=bookworm"
+    assert_called "podman save --format docker-archive -o $E2E_TMP/registry.drycc.dev_drycc_valkey_$tag.tar"
+    assert_called "kind load image-archive $E2E_TMP/registry.drycc.dev_drycc_valkey_$tag.tar --name $CLUSTER"
     assert_called "podman exec $CLUSTER-control-plane crictl images"
   fi
   if [ -n "$saved_version" ]; then export VERSION=$saved_version; else unset VERSION; fi
@@ -493,7 +493,7 @@ test_build_and_load_honors_version_and_codename() {
   if ! build_and_load > /dev/null 2>&1; then
     bad "build_and_load with explicit values failed"
   else
-    assert_called "make -C $REPO_ROOT podman-build DRYCC_REGISTRY=registry.drycc.cc VERSION=e2e-x CODENAME=bookworm"
+    assert_called "make -C $REPO_ROOT podman-build DRYCC_REGISTRY=registry.drycc.dev VERSION=e2e-x CODENAME=bookworm"
   fi
   if [ -n "$saved_version" ]; then export VERSION=$saved_version; else unset VERSION; fi
   if [ -n "$saved_codename" ]; then export CODENAME=$saved_codename; else unset CODENAME; fi
@@ -508,7 +508,7 @@ test_install_chart_exact_command() {
     bad "install_chart failed"
   else
     assert_called "helm dependency build $REPO_ROOT/charts/valkey"
-    assert_called "helm upgrade --install valkey $REPO_ROOT/charts/valkey -n drycc-valkey --create-namespace -f $REPO_ROOT/_tests/values.yaml --set imageRegistry=registry.drycc.cc --set imageTag=e2e-x --set imagePullPolicy=IfNotPresent"
+    assert_called "helm upgrade --install valkey $REPO_ROOT/charts/valkey -n drycc-valkey --create-namespace -f $REPO_ROOT/_tests/values.yaml --set imageRegistry=registry.drycc.dev --set imageTag=e2e-x --set imagePullPolicy=IfNotPresent"
     refute_called "storage"
   fi
   if [ -n "$saved_version" ]; then export VERSION=$saved_version; else unset VERSION; fi
@@ -571,7 +571,7 @@ test_upgrade_chart_derives_tag_on_reuse() {
   if ! upgrade_chart drycc-valkey "$REPO_ROOT/_tests/values.yaml" > /dev/null 2>&1; then
     bad "upgrade_chart failed"
   else
-    assert_called "helm upgrade valkey $REPO_ROOT/charts/valkey -n drycc-valkey -f $REPO_ROOT/_tests/values.yaml --set imageRegistry=registry.drycc.cc --set imageTag=e2e-live --set imagePullPolicy=IfNotPresent"
+    assert_called "helm upgrade valkey $REPO_ROOT/charts/valkey -n drycc-valkey -f $REPO_ROOT/_tests/values.yaml --set imageRegistry=registry.drycc.dev --set imageTag=e2e-live --set imagePullPolicy=IfNotPresent"
   fi
   if [ -n "$saved_version" ]; then export VERSION=$saved_version; fi
 }
@@ -595,10 +595,10 @@ test_persistence_fixtures_render_image_and_reset_owned_resources() {
     assert_order "kubectl apply -n drycc-valkey-persistence -f $E2E_TMP/persistent-volumes.yaml" \
       "kubectl -n drycc-valkey-persistence wait --for=condition=complete job/valkey-e2e-prepare-data --timeout=300s"
     assert_order "kubectl -n drycc-valkey-persistence wait --for=condition=complete job/valkey-e2e-prepare-data --timeout=300s" \
-      "helm upgrade --install valkey $REPO_ROOT/charts/valkey -n drycc-valkey-persistence --create-namespace -f $REPO_ROOT/_tests/values-persistence.yaml --set imageRegistry=registry.drycc.cc --set imageTag=e2e-x --set imagePullPolicy=IfNotPresent"
+      "helm upgrade --install valkey $REPO_ROOT/charts/valkey -n drycc-valkey-persistence --create-namespace -f $REPO_ROOT/_tests/values-persistence.yaml --set imageRegistry=registry.drycc.dev --set imageTag=e2e-x --set imagePullPolicy=IfNotPresent"
     refute_called "helm uninstall valkey -n drycc-valkey-persistence"
     refute_called "delete pvc"
-    if grep -Fq "image: registry.drycc.cc/drycc/valkey:e2e-x" "$E2E_TMP/persistent-volumes.yaml"; then
+    if grep -Fq "image: registry.drycc.dev/drycc/valkey:e2e-x" "$E2E_TMP/persistent-volumes.yaml"; then
       ok
     else
       bad "persistence fixture did not render the exact image"
@@ -683,7 +683,7 @@ test_ensure_client_pod_applies_and_waits() {
     assert_order "kubectl -n drycc-valkey delete pod drycc-valkey-e2e-client --ignore-not-found --grace-period=0 --force" \
       "kubectl apply -n drycc-valkey -f -"
     assert_called "kubectl -n drycc-valkey wait --for=condition=Ready pod/drycc-valkey-e2e-client --timeout=10s"
-    if grep -Fq "image: registry.drycc.cc/drycc/valkey:e2e-x" "$FAKE_CALLS.stdin" \
+    if grep -Fq "image: registry.drycc.dev/drycc/valkey:e2e-x" "$FAKE_CALLS.stdin" \
       && grep -Fq "imagePullPolicy: IfNotPresent" "$FAKE_CALLS.stdin"; then
       ok
     else
@@ -957,7 +957,7 @@ test_ensure_client_pod_derives_tag_on_reuse() {
   : > "$FAKE_CALLS"
   : > "$FAKE_CALLS.stdin"
   if ( ensure_client_pod drycc-valkey ) > /dev/null 2>&1; then
-    if grep -Fq "image: registry.drycc.cc/drycc/valkey:e2e-live" "$FAKE_CALLS.stdin"; then
+    if grep -Fq "image: registry.drycc.dev/drycc/valkey:e2e-live" "$FAKE_CALLS.stdin"; then
       ok
     else
       bad "client pod did not use the live StatefulSet image tag"

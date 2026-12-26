@@ -48,7 +48,7 @@ Registry 和 Database 的同级套件都证明了这类缺陷只有真实集群�
 ## 6. 约束
 
 - 镜像由当前 commit 构建：`make podman-build DRYCC_REGISTRY=${DEV_REGISTRY} VERSION=<e2e-tag> CODENAME=${CODENAME}`，然后 `podman save --format docker-archive` + `kind load image-archive` 预加载。`CODENAME` 和 `DEV_REGISTRY` 都由 Woodpecker 注入，必填且没有默认值，不限定为固定值；Chart 通过 `--set imageRegistry=$DEV_REGISTRY` 使用同一 registry（`imageOrg` 仍为 `drycc`），并传 `--set imageTag=$VERSION --set imagePullPolicy=IfNotPresent`。
-- Chart 依赖 `common ~1.1.6`（`oci://registry.drycc.cc/drycc/charts`），安装前必须 `helm dependency build`；生成的 `Chart.lock`、`charts/common` 应被 gitignore。
+- Chart 依赖 `common ~1.1.6`（`oci://registry.drycc.dev/drycc/charts`），安装前必须 `helm dependency build`；生成的 `Chart.lock`、`charts/common` 应被 gitignore。
 - Chart 的 `volumeClaimTemplates` 只在 `persistence.enabled=true` 时渲染。kind 没有默认 StorageClass，E2E 用三个静态 `hostPath` PV（`storageClassName: valkey-e2e-local`）绑定 PVC，不引入动态 provisioner 镜像。
 - StatefulSet 的 `spec.volumeClaimTemplates` 是不可变字段，不能从 `persistence.enabled=false` 的 release 升级得到；持久化场景必须用新的 release/namespace 首次安装。
 - `hostPath` 目录默认 root 所有，而容器以 uid/gid 1001 运行；安装前用一个 root Job `mkdir -p` 并 `chown 1001:1001`。
